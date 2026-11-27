@@ -37,15 +37,20 @@ jobs:
         with:
           python-version: "3.12"
 
+
       - name: Download ExifTool
         run: |
           VER=$(curl -fsSL https://exiftool.org/ver.txt | tr -d '[:space:]' || true)
           VER=${VER:-$EXIFTOOL_FALLBACK_VERSION}
           echo "Using ExifTool $VER"
-          curl -fL -A "Mozilla/5.0" -o exiftool.tar.gz \
-            "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-${VER}.tar.gz/download"
+
+          curl --retry 3 --retry-all-errors -fL \
+            -o exiftool.tar.gz \
+            "https://downloads.sourceforge.net/project/exiftool/Image-ExifTool-${VER}.tar.gz"
+
           tar -xzf exiftool.tar.gz
           mv "Image-ExifTool-${VER}" exiftool_bundle
+
 
       - name: Build the app, .pkg and .dmg
         env:
@@ -79,7 +84,7 @@ jobs:
           try { $ver = (Invoke-WebRequest -UseBasicParsing https://exiftool.org/ver.txt).Content.ToString().Trim() } catch {}
           Write-Host "Using ExifTool $ver"
           Invoke-WebRequest -UseBasicParsing -UserAgent "Mozilla/5.0" `
-            -Uri "https://sourceforge.net/projects/exiftool/files/exiftool-${ver}_64.zip/download" `
+            -Uri "https://downloads.sourceforge.net/project/exiftool/exiftool-${ver}_64.zip"
             -OutFile exiftool.zip
           Expand-Archive exiftool.zip -DestinationPath exiftool_zip
           $exe = Get-ChildItem exiftool_zip -Recurse -Filter "exiftool(-k).exe" | Select-Object -First 1
