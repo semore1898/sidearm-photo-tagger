@@ -1,0 +1,136 @@
+# Builds the Mac apps (Apple Silicon and Intel) and the Windows app on GitHub's
+# own computers, and attaches them to a Release.
+#
+# To publish a release: create a tag that starts with "v" (for example v1.0)
+# and push it. To just test the build without publishing, open the Actions tab,
+# choose "Build apps", and click "Run workflow". Files then appear as downloads
+# on the run's page.
+name: Build apps
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Used only if exiftool.org's version file can't be reached.
+  EXIFTOOL_FALLBACK_VERSION: "13.64"
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest      # Apple Silicon Macs
+            arch: apple-silicon
+          - runner: macos-15-intel    # Intel Macs (GitHub retires these runners in fall 2027)
+            arch: intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download ExifTool
+        run: |
+          VER=$(curl -fsSL https://exiftool.org/ver.txt | tr -d '[:space:]' || true)
+          VER=${VER:-$EXIFTOOL_FALLBACK_VERSION}
+          echo "Using ExifTool $VER"
+          curl -fL -A "Mozilla/5.0" -o exiftool.tar.gz \
+            "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-${VER}.tar.gz/download"
+          tar -xzf exiftool.tar.gz
+          mv "Image-ExifTool-${VER}" exiftool_bundle
+
+      - name: Build the app, .pkg and .dmg
+        env:
+          VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '0.0.0' }}
+        run: bash build_mac_app.sh
+
+      - name: Name the files
+        run: |
+          mkdir out
+          cp "dist/Photo Tagger.pkg" "out/Photo-Tagger-${{ github.ref_name }}-mac-${{ matrix.arch }}.pkg"
+          cp "dist/Photo Tagger.dmg" "out/Photo-Tagger-${{ github.ref_name }}-mac-${{ matrix.arch }}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-${{ matrix.arch }}
+          path: out/*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download ExifTool
+        shell: pwsh
+        run: |
+          $ver = $env:EXIFTOOL_FALLBACK_VERSION
+          try { $ver = (Invoke-WebRequest -UseBasicParsing https://exiftool.org/ver.txt).Content.ToString().Trim() } catch {}
+          Write-Host "Using ExifTool $ver"
+          Invoke-WebRequest -UseBasicParsing -UserAgent "Mozilla/5.0" `
+            -Uri "https://sourceforge.net/projects/exiftool/files/exiftool-${ver}_64.zip/download" `
+            -OutFile exiftool.zip
+          Expand-Archive exiftool.zip -DestinationPath exiftool_zip
+          $exe = Get-ChildItem exiftool_zip -Recurse -Filter "exiftool(-k).exe" | Select-Object -First 1
+          Copy-Item $exe.FullName exiftool.exe
+          Copy-Item (Join-Path $exe.DirectoryName "exiftool_files") exiftool_files -Recurse
+
+      - name: Install build tools
+        run: pip install pyinstaller pillow certifi
+
+      - name: Make the icon (only if icon.png is in the repo)
+        shell: pwsh
+        run: |
+          if (Test-Path icon.png) {
+            python -c "from PIL import Image; Image.open('icon.png').save('icon.ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+          }
+
+      - name: Build the app
+        shell: pwsh
+        run: |
+          $iconArgs = @()
+          if (Test-Path icon.ico) { $iconArgs = @("--icon", "icon.ico") }
+          pyinstaller --noconfirm --clean --windowed --name "Photo Tagger" @iconArgs `
+            --add-data "exiftool.exe;." --add-data "exiftool_files;exiftool_files" `
+            photo_tagger.py
+
+      - name: Zip it
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Compress-Archive -Path "dist/Photo Tagger" -DestinationPath "out/Photo-Tagger-${{ github.ref_name }}-windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*
+
+  release:
+    needs: [mac, windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" artifacts/* \
+            --repo "${{ github.repository }}" \
+            --title "Photo Tagger ${{ github.ref_name }}" \
+            --generate-notes

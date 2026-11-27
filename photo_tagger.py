@@ -18,6 +18,7 @@ Works on Mac and Windows.
 """
 
 import json
+import math
 import os
 import re
 import shutil
@@ -97,12 +98,7 @@ def run(cmd):
                           encoding="utf-8", errors="replace", **kwargs)
 
 
-def read_keywords(exiftool, path):
-    r = run([exiftool, "-json", "-charset", "iptc=utf8", "-IPTC:Keywords",
-             "-XMP-dc:Subject", path])
-    if r.returncode != 0 or not r.stdout.strip():
-        return []
-    data = json.loads(r.stdout)[0]
+def _names_from(data):
     raw = data.get("Keywords") or data.get("Subject") or []
     if not isinstance(raw, list):
         raw = [raw]
@@ -113,6 +109,77 @@ def read_keywords(exiftool, path):
             if part and part not in names:
                 names.append(part)
     return names
+
+
+def read_keywords(exiftool, path):
+    r = run([exiftool, "-json", "-charset", "iptc=utf8", "-IPTC:Keywords",
+             "-XMP-dc:Subject", path])
+    if r.returncode != 0 or not r.stdout.strip():
+        return []
+    return _names_from(json.loads(r.stdout)[0])
+
+
+def read_keywords_batch(exiftool, paths):
+    """Keywords for many photos with a few ExifTool runs instead of one each.
+    Returns {normalized path: [names]}. Photos ExifTool couldn't read are left out."""
+    paths = list(paths)
+    result = {}
+    for start in range(0, len(paths), 200):
+        chunk = paths[start:start + 200]
+        argfile = None
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".args", delete=False,
+                                             encoding="utf-8") as tf:
+                tf.write("\n".join(["-json", "-charset", "iptc=utf8",
+                                    "-IPTC:Keywords", "-XMP-dc:Subject"] + chunk))
+                argfile = tf.name
+            r = run([exiftool, "-@", argfile])
+        finally:
+            if argfile and os.path.exists(argfile):
+                os.unlink(argfile)
+        if not r.stdout.strip():
+            continue
+        try:
+            entries = json.loads(r.stdout)
+        except ValueError:
+            continue
+        for entry in entries:
+            if entry.get("SourceFile"):
+                result[os.path.normpath(entry["SourceFile"])] = _names_from(entry)
+    return result
+
+
+IGNORE_TAG = "_ignore"  # keyword that tells Step 2 to leave a photo alone
+
+
+def split_ignore(names):
+    """('Becca Heineman', '_ignore') -> (['Becca Heineman'], True)"""
+    clean = [n for n in names if n.casefold() != IGNORE_TAG]
+    return clean, len(clean) != len(names)
+
+
+def set_ignored(exiftool, paths, on=True):
+    """Add or remove the ignore keyword on many photos in one ExifTool run.
+    Player-name keywords already on the photos are left as they are."""
+    args = ["-charset", "utf8", "-codedcharacterset=utf8",
+            "-overwrite_original", "-m",
+            f"-IPTC:Keywords-={IGNORE_TAG}", f"-XMP-dc:Subject-={IGNORE_TAG}"]
+    if on:
+        args += [f"-IPTC:Keywords+={IGNORE_TAG}",
+                 f"-XMP-dc:Subject+={IGNORE_TAG}"]
+    args += list(paths)
+    argfile = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".args", delete=False,
+                                         encoding="utf-8") as tf:
+            tf.write("\n".join(args))
+            argfile = tf.name
+        r = run([exiftool, "-@", argfile])
+        details = "\n".join(p for p in (r.stderr.strip(), r.stdout.strip()) if p)
+        return r.returncode == 0, details
+    finally:
+        if argfile and os.path.exists(argfile):
+            os.unlink(argfile)
 
 
 # ------------------------------------------------------------ text builders
@@ -143,16 +210,41 @@ def join_names(names):
     return ", ".join(names[:-1]) + f", and {names[-1]}"
 
 
+def caption_player_names(names, player_numbers):
+    """Add roster jersey numbers to caption names: 'Rico Yarbrough (0)'."""
+    caption_names = []
+    for name in names:
+        number = player_numbers.get(name.casefold(), "")
+        caption_names.append(f"{name} ({number})" if number else name)
+    return join_names(caption_names)
+
+
+def build_texts(names, team, sport, opponent, date, player_numbers):
+    """Headline, caption and file-name base for one photo.
+    Returns (headline, caption, base, generic) where generic means no player name."""
+    noun = "match" if is_match_sport(sport) else "game"
+    handles = [handle(n) for n in names if handle(n)]
+    if handles:
+        headline = " ".join(handles)
+        caption = (f"{caption_player_names(names, player_numbers)} in "
+                   f"{possessive(team)} {sport.lower()} {noun} against "
+                   f"{opponent} on {date}")
+        return headline, caption, f"{'-'.join(handles)}-vs-{slug(opponent)}", False
+    caption = f"{team} {sport.lower()} in action against {opponent} on {date}"
+    return "", caption, f"{slug(team)}-{slug(sport)}-vs-{slug(opponent)}", True
+
+
 def slug(text):
     text = re.sub(r"['’]", "", text)
     text = re.sub(r"[^A-Za-z0-9]+", "-", text.strip().lower())
     return text.strip("-")
 
 
-def process(exiftool, folder, team, sport, opponent, date, log, done):
+def process(exiftool, folder, team, sport, opponent, date, photographer, crop_boxes,
+            player_numbers, mark_done, log, done):
     try:
-        team, sport, opponent, date = (safe(team), safe(sport), safe(opponent),
-                                       safe(date))
+        team, sport, opponent, date, photographer = (safe(team), safe(sport), safe(opponent),
+                                                         safe(date), safe(photographer))
         out = os.path.join(folder, "Tagged")
         os.makedirs(out, exist_ok=True)
         noun = "match" if is_match_sport(sport) else "game"
@@ -164,34 +256,65 @@ def process(exiftool, folder, team, sport, opponent, date, log, done):
             log("No .jpg files found in that folder.")
             return
         used = {}
-        ok = skipped = 0
+        ok = skipped = ignored = 0
+        processed = []
+        batch = read_keywords_batch(
+            exiftool, [os.path.normpath(os.path.join(folder, f)) for f in files])
         for f in files:
-            src = os.path.join(folder, f)
-            names = read_keywords(exiftool, src)
-            handles = [handle(n) for n in names if handle(n)]
-            if handles:
-                headline = " ".join(handles)
-                caption = (f"{join_names(names)} in {possessive(team)} {sport.lower()} "
-                           f"{noun} against {opponent} on {date}")
-                base = f"{'-'.join(handles)}-vs-{opp_slug}"
-            else:
-                # No keyword: generic caption, no headline, generic filename
-                headline = ""
-                caption = (f"{team} {sport.lower()} in action against "
-                           f"{opponent} on {date}")
-                base = f"{slug(team)}-{slug(sport)}-vs-{opp_slug}"
+            src = os.path.normpath(os.path.join(folder, f))
+            names = batch.get(src)
+            if names is None:
+                names = read_keywords(exiftool, src)
+            if split_ignore(names)[1]:
+                log(f"Ignored (left alone): {f}")
+                ignored += 1
+                continue
+            headline, caption, base, generic = build_texts(
+                names, team, sport, opponent, date, player_numbers)
+            if generic:
                 log(f"No keyword on {f} (used generic caption)")
                 skipped += 1
             count = used.get(base, 0) + 1
             used[base] = count
             fname = f"{base}.jpg" if count == 1 else f"{base}-{count}.jpg"
             dest = os.path.join(out, fname)
-            shutil.copy2(src, dest)
+            crop = crop_boxes.get(src) if crop_boxes else None
+            if crop and HAVE_PIL:
+                try:
+                    with Image.open(src) as source_image:
+                        oriented = ImageOps.exif_transpose(source_image)
+                        l, t, r, b = crop
+                        cropped = oriented.crop((int(round(l)), int(round(t)),
+                                                 int(round(r)), int(round(b))))
+                        save_kwargs = {}
+                        exif = oriented.getexif()
+                        if exif:
+                            exif[274] = 1  # pixels are now physically oriented
+                            save_kwargs["exif"] = exif.tobytes()
+                        if oriented.info.get("icc_profile"):
+                            save_kwargs["icc_profile"] = oriented.info["icc_profile"]
+                        # Website-ready output: exact 1920x1080 pixels (16:9).
+                        resampling = getattr(Image, "Resampling", Image).LANCZOS
+                        website_image = cropped.resize((1920, 1080), resampling)
+                        website_image.save(dest, format="JPEG", quality=95, **save_kwargs)
+                except Exception as crop_error:
+                    log(f"CROP ERROR on {f}: {crop_error}")
+                    continue
+            else:
+                shutil.copy2(src, dest)
 
             args = [
                 "-charset", "utf8",
                 "-codedcharacterset=utf8",
                 "-overwrite_original", "-m",
+            ]
+            if crop and HAVE_PIL:
+                # Pillow drops IPTC/XMP when it re-saves a cropped photo, so copy
+                # everything back from the original. The pixels are already
+                # rotated upright, so force Orientation to normal afterwards.
+                args += ["-TagsFromFile", src, "-all:all",
+                         "-Orientation#=1", "-ThumbnailImage="]
+            args += [
                 f"-IPTC:Headline={headline}",
                 f"-XMP-photoshop:Headline={headline}",
                 f"-IPTC:Caption-Abstract={caption}",
@@ -199,6 +322,10 @@ def process(exiftool, folder, team, sport, opponent, date, log, done):
                 f"-EXIF:ImageDescription={caption}",
                 dest,
             ]
+            if photographer:
+                args[-1:-1] = [f"-EXIF:Copyright={photographer}",
+                               f"-IPTC:CopyrightNotice={photographer}",
+                               f"-XMP-dc:Rights={photographer}"]
             with tempfile.NamedTemporaryFile("w", suffix=".args", delete=False,
                                              encoding="utf-8") as tf:
                 tf.write("\n".join(args))
@@ -210,8 +337,14 @@ def process(exiftool, folder, team, sport, opponent, date, log, done):
                 continue
             log(f"{f}  ->  {fname}")
             ok += 1
+            processed.append(src)
+        if mark_done and processed:
+            good, err = set_ignored(exiftool, processed, True)
+            log(f"\nMarked {len(processed)} original photo(s) as ignored so the "
+                "next game skips them." if good else
+                f"\nCouldn't mark the originals as ignored: {err}")
         log(f"\nDone. {ok} tagged ({skipped} had no keyword and got the "
-            f"generic caption).\nSaved in: {out}")
+            f"generic caption). {ignored} ignored.\nSaved in: {out}")
     except Exception as e:  # noqa
         log(f"Unexpected error: {e}")
     finally:
@@ -275,39 +408,73 @@ class _RosterParser(HTMLParser):
             self._link_text.append(d)
 
 
-def parse_roster_names(html):
+def parse_roster_players(html):
+    """Return roster records with names and jersey numbers when available."""
     p = _RosterParser()
     p.feed(html)
-    names = []
-
-    def add(n):
-        n = re.sub(r"^\d+\s+", "", n).strip()
-        if (n and not re.search(r"\d", n) and 1 <= len(n.split()) <= 5
-                and n not in names):
-            names.append(n)
-
+    players, seen = [], set()
+    number_headers = {"no", "no.", "#", "num", "number", "jersey", "jersey number"}
+    name_headers = {"name", "full name", "player"}
     for table in p.tables:
-        header_i = None
-        for r_i, row in enumerate(table):
-            low = [c.lower() for c in row]
+        header = None
+        for row_i, row in enumerate(table):
+            low = [c.strip().lower() for c in row]
             if "title" in low:
-                break  # coaching staff table
-            col = next((k for k, c in enumerate(low)
-                        if c in ("name", "full name", "player")), None)
-            if col is not None:
-                header_i = (r_i, col)
                 break
-        if not header_i:
+            name_col = next((i for i, value in enumerate(low) if value in name_headers), None)
+            if name_col is not None:
+                number_col = next((i for i, value in enumerate(low) if value in number_headers), None)
+                header = (row_i, name_col, number_col)
+                break
+        if header is None:
             continue
-        r_i, col = header_i
-        for row in table[r_i + 1:]:
-            if len(row) > col:
-                add(row[col])
-    if not names:  # fallback: player-page links
+        row_i, name_col, number_col = header
+        for row in table[row_i + 1:]:
+            if name_col >= len(row):
+                continue
+            name = re.sub(r"^\d+\s+", "", row[name_col]).strip()
+            number = row[number_col].strip().lstrip("#") if number_col is not None and number_col < len(row) else ""
+            if not re.fullmatch(r"\d{1,3}", number):
+                number = ""
+            key = name.casefold()
+            if name and 1 <= len(name.split()) <= 5 and not re.search(r"\d", name) and key not in seen:
+                players.append({"name": name, "number": number})
+                seen.add(key)
+    if not players:
         for text in p.links:
             if re.fullmatch(r"[A-Za-z.'’\- ]+", text) and "bio" not in text.lower():
-                add(text)
-    return names
+                name = text.strip()
+                if name.casefold() not in seen:
+                    players.append({"name": name, "number": ""})
+                    seen.add(name.casefold())
+    return players
+
+
+def parse_roster_names(html):
+    """Backward-compatible names-only roster parser."""
+    return [player["name"] for player in parse_roster_players(html)]
+
+
+def normalize_player(value):
+    """Accept old name-only entries, structured records, or editable roster lines."""
+    if isinstance(value, dict):
+        name = str(value.get("name", "")).strip()
+        number = str(value.get("number", "")).strip().lstrip("#")
+    else:
+        line = str(value).strip()
+        match = re.match(r"^#?(\d{1,3})\s*(?:\|\s*|\s+)(.+)$", line)
+        if match:
+            number, name = match.group(1), match.group(2).strip()
+        else:
+            number, name = "", line
+    if not re.fullmatch(r"\d{1,3}", number):
+        number = ""
+    return {"name": name, "number": number}
+
+
+def player_label(player):
+    player = normalize_player(player)
+    return f"#{player['number']} {player['name']}" if player["number"] else player["name"]
 
 
 def fetch_html(url):
@@ -357,17 +524,91 @@ def write_keywords(exiftool, path, names):
     for n in map(safe, names):
         args += [f"-IPTC:Keywords+={n}", f"-XMP-dc:Subject+={n}"]
     args.append(path)
-    with tempfile.NamedTemporaryFile("w", suffix=".args", delete=False,
-                                     encoding="utf-8") as tf:
-        tf.write("\n".join(args))
-        argfile = tf.name
-    r = run([exiftool, "-@", argfile])
-    os.unlink(argfile)
-    return r.returncode == 0, r.stderr.strip()
+
+    argfile = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".args", delete=False,
+                                         encoding="utf-8") as tf:
+            tf.write("\n".join(args))
+            argfile = tf.name
+        r = run([exiftool, "-@", argfile])
+        details = "\n".join(part for part in
+                             (r.stderr.strip(), r.stdout.strip()) if part)
+        if r.returncode != 0 and not details:
+            details = f"ExifTool exited with code {r.returncode}."
+        return r.returncode == 0, details
+    finally:
+        if argfile and os.path.exists(argfile):
+            os.unlink(argfile)
+
+
+CROPS_FILENAME = ".photo_tagger_crops.json"
+
+
+def load_crops(folder):
+    """Crops saved for this folder: {full path: (left, top, right, bottom)}."""
+    try:
+        with open(os.path.join(folder, CROPS_FILENAME), encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:  # noqa
+        return {}
+    crops = {}
+    for name, box in raw.items():
+        path = os.path.normpath(os.path.join(folder, name))
+        if os.path.exists(path) and isinstance(box, list) and len(box) == 4:
+            crops[path] = tuple(float(v) for v in box)
+    return crops
+
+
+def save_crops(folder, crop_boxes):
+    here = os.path.normpath(folder)
+    data = {os.path.basename(p): list(box) for p, box in crop_boxes.items()
+            if os.path.dirname(os.path.normpath(p)) == here}
+    path = os.path.join(folder, CROPS_FILENAME)
+    try:
+        if data:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        elif os.path.exists(path):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def scan_folder(exiftool, folder, team, sport, opponent, date, roster_names,
+                crop_boxes, player_numbers):
+    """What Step 2 is about to do, without changing anything."""
+    files = [os.path.normpath(os.path.join(folder, f))
+             for f in sorted(os.listdir(folder))
+             if os.path.splitext(f)[1].lower() in EXTS and not f.startswith(".")]
+    batch = read_keywords_batch(exiftool, files)
+    stats = dict(total=len(files), tagged=0, untagged=0, ignored=0, crops=0,
+                 unknown=[], sample=None)
+    for src in files:
+        names = batch.get(src)
+        if names is None:
+            names = read_keywords(exiftool, src)
+        clean, is_ignored = split_ignore(names)
+        if is_ignored:
+            stats["ignored"] += 1
+            continue
+        stats["tagged" if clean else "untagged"] += 1
+        if src in crop_boxes:
+            stats["crops"] += 1
+        if roster_names:
+            for n in clean:
+                if n.casefold() not in roster_names and n not in stats["unknown"]:
+                    stats["unknown"].append(n)
+        if stats["sample"] is None:
+            h, c, base, _g = build_texts(clean, team, sport, opponent, date,
+                                         player_numbers)
+            stats["sample"] = (os.path.basename(src), f"{base}.jpg", h, c)
+    return stats
 
 
 def list_photos(folder):
-    return [os.path.join(folder, f) for f in sorted(os.listdir(folder))
+    return [os.path.normpath(os.path.join(folder, f))
+            for f in sorted(os.listdir(folder))
             if os.path.splitext(f)[1].lower() in EXTS and not f.startswith(".")]
 
 
@@ -383,6 +624,11 @@ class TaggerTab(ttk.Frame):
         self.roster = []
         self.files, self.i, self.photo = [], 0, None
         self.prev_names = []
+        self.saving = False
+        self.ignored = False
+        self.folder = ""
+        self.states = {}       # path -> "tagged" | "untagged" | "ignored"
+        self.skipped = set()   # photos you pressed Skip on this session
 
         srow = ttk.Frame(self)
         srow.pack(fill="x", padx=10, pady=(8, 2))
@@ -401,8 +647,67 @@ class TaggerTab(ttk.Frame):
         box = tk.Frame(self, width=self.W, height=self.H, bg="#222")
         box.pack(padx=10)
         box.pack_propagate(False)
-        self.img_label = tk.Label(box, bg="#222")
-        self.img_label.pack(expand=True)
+
+        # Interactive photo preview: scroll to zoom, drag to pan.
+        self.preview = tk.Canvas(box, bg="#222", highlightthickness=0,
+                                 cursor="crosshair")
+        self.preview.pack(fill="both", expand=True)
+        self.original_img = None
+        self.preview_photo = None
+        self.zoom = 1.0
+        self.preview_x = 0.0
+        self.preview_y = 0.0
+        self._drag_anchor = None
+        self.crop_boxes = {}  # file path -> (left, top, right, bottom), in oriented image pixels
+        self.crop_mode = False
+        self._crop_drag_anchor = None
+        self.preview.bind("<MouseWheel>", self.on_preview_wheel)
+        self.preview.bind("<Button-4>", lambda e: self.zoom_at(e.x, e.y, 1.2))
+        self.preview.bind("<Button-5>", lambda e: self.zoom_at(e.x, e.y, 1 / 1.2))
+        self.preview.bind("<ButtonPress-1>", self.start_pan)
+        self.preview.bind("<B1-Motion>", self.pan_preview)
+        self.preview.bind("<Double-Button-1>", self.reset_zoom)
+        self.preview.bind("<ButtonRelease-1>", self.crop_release)
+        try:
+            self.preview.bind("<TouchpadScroll>", self.on_touchpad_scroll)
+        except tk.TclError:
+            pass  # older Tk: trackpad scrolling arrives as <MouseWheel>
+        self.preview.bind("<Shift-MouseWheel>", self.on_preview_hscroll)
+        self.pinch_ok = False
+        self._pinch_monitor = self._pinch_handler = None
+        mod = "Command" if sys.platform == "darwin" else "Control"
+        for key in ("equal", "plus"):
+            self.bind_all(f"<{mod}-{key}>", lambda e: self.zoom_keys(1.25))
+        self.bind_all(f"<{mod}-minus>", lambda e: self.zoom_keys(1 / 1.25))
+        self.bind_all(f"<{mod}-Key-0>", lambda e: self.reset_zoom())
+        back_key, fwd_key = (("<Command-bracketleft>", "<Command-bracketright>")
+                             if sys.platform == "darwin" else
+                             ("<Alt-Left>", "<Alt-Right>"))
+        self.bind_all(back_key, lambda e: self.back() if self.winfo_ismapped() else None)
+        self.bind_all(fwd_key, lambda e: self.skip() if self.winfo_ismapped() else None)
+
+        zoom_row = ttk.Frame(self)
+        zoom_row.pack(pady=(3, 0))
+        ttk.Button(zoom_row, text="−", width=4,
+                   command=lambda: self.zoom_at(self.W / 2, self.H / 2, 1 / 1.25)
+                   ).pack(side="left", padx=2)
+        ttk.Button(zoom_row, text="+", width=4,
+                   command=lambda: self.zoom_at(self.W / 2, self.H / 2, 1.25)
+                   ).pack(side="left", padx=2)
+        ttk.Button(zoom_row, text="Fit / Reset",
+                   command=self.reset_zoom).pack(side="left", padx=2)
+        self.crop_button = ttk.Button(zoom_row, text="16:9 Crop",
+                                      command=self.toggle_crop_mode)
+        self.crop_button.pack(side="left", padx=2)
+        self.clear_crop_button = ttk.Button(zoom_row, text="Clear Crop",
+                                            command=self.clear_crop)
+        self.clear_crop_button.pack(side="left", padx=2)
+        self.zoom_label = ttk.Label(zoom_row, text="", width=8)
+        self.zoom_label.pack(side="left", padx=(10, 2))
+        self.setup_pinch()
+        if self.pinch_ok:
+            ttk.Label(zoom_row, text="Pinch to zoom, two-finger scroll to pan"
+                      ).pack(side="left", padx=4)
 
         ttk.Label(self, text="Click player names below (click again to undo), "
                   "or type. Enter = save and next."
@@ -436,17 +741,42 @@ class TaggerTab(ttk.Frame):
         ttk.Button(row, text="Same as previous",
                    command=self.same_as_prev).pack(side="left", padx=3)
         ttk.Button(row, text="Skip", command=self.skip).pack(side="left", padx=3)
+        ign = ttk.Menubutton(row, text="Ignore \u25be")
+        menu = tk.Menu(ign, tearoff=0)
+        menu.add_command(label="Ignore this photo, go to next",
+                         command=self.ignore_here)
+        menu.add_command(label="Ignore this photo and every photo after it",
+                         command=self.ignore_from_here)
+        menu.add_command(label="Ignore every photo before this one",
+                         command=self.ignore_before_here)
+        menu.add_separator()
+        menu.add_command(label="Stop ignoring this photo",
+                         command=self.unignore_here)
+        menu.add_command(label="Stop ignoring every photo in the folder",
+                         command=self.unignore_all)
+        ign["menu"] = menu
+        ign.pack(side="left", padx=3)
         ttk.Button(row, text="Save and next (Enter)",
                    command=self.save_next).pack(side="left", padx=3)
+        ttk.Button(row, text="Next untagged \u203a",
+                   command=self.next_untagged).pack(side="left", padx=3)
 
         self.status = ttk.Label(self, text="")
         self.status.pack(anchor="w", padx=10)
+        mod_name = "Cmd" if sys.platform == "darwin" else "Ctrl"
+        back_name, fwd_name = (("Cmd+[", "Cmd+]") if sys.platform == "darwin"
+                               else ("Alt+Left", "Alt+Right"))
+        ttk.Label(self, foreground="gray",
+                  text=f"Shortcuts: {back_name} back, {fwd_name} skip, "
+                       f"{mod_name}+Plus/Minus zoom, {mod_name}+0 fit."
+                  ).pack(anchor="w", padx=10)
         self.load_roster()
 
     # ---- roster
     def load_roster(self):
         sport = self.sport_var.get().strip()
-        self.roster = list(self.cfg.get("rosters", {}).get(sport, []))
+        self.roster = [normalize_player(p) for p in self.cfg.get("rosters", {}).get(sport, [])]
+        self.roster = [p for p in self.roster if p["name"]]
         if not sport:
             msg = "Pick a sport to load its roster"
         elif self.roster:
@@ -483,13 +813,13 @@ class TaggerTab(ttk.Frame):
             win.config(cursor="watch")
             win.update_idletasks()
             try:
-                names = parse_roster_names(fetch_html(url))
+                players = parse_roster_players(fetch_html(url))
             except Exception as e:  # noqa
                 win.config(cursor="")
                 messagebox.showerror("Couldn't load the page", str(e), parent=win)
                 return
             win.config(cursor="")
-            if not names:
+            if not players:
                 messagebox.showwarning(
                     "No names found",
                     "That page didn't have a roster table I could read. You "
@@ -497,22 +827,22 @@ class TaggerTab(ttk.Frame):
                     parent=win)
                 return
             text.delete("1.0", "end")
-            text.insert("1.0", "\n".join(names))
-            status.config(text=f"Found {len(names)} names. Check them, then "
+            text.insert("1.0", "\n".join(player_label(p) for p in players))
+            status.config(text=f"Found {len(players)} players. Check names and numbers, then "
                                "click Save roster.")
 
         ttk.Button(urow, text="Import", command=do_import).pack(side="left",
                                                                 padx=(6, 0))
-        status = ttk.Label(win, text="One player per line. You can edit the "
+        status = ttk.Label(win, text="One player per line. Use #12 Jane Smith (or 12 | Jane Smith) to include a jersey number. You can edit the "
                            "list by hand.")
         status.pack(anchor="w", padx=10, pady=6)
         text.pack(fill="both", expand=True, padx=10)
-        text.insert("1.0", "\n".join(self.roster))
+        text.insert("1.0", "\n".join(player_label(p) for p in self.roster))
 
         def save():
-            names = [ln.strip() for ln in text.get("1.0", "end").splitlines()
-                     if ln.strip()]
-            self.cfg.setdefault("rosters", {})[sport] = names
+            players = [normalize_player(ln) for ln in text.get("1.0", "end").splitlines()
+                       if ln.strip()]
+            self.cfg.setdefault("rosters", {})[sport] = [p for p in players if p["name"]]
             self.cfg.setdefault("roster_urls", {})[sport] = url_var.get().strip()
             save_config(self.cfg)
             win.destroy()
@@ -526,39 +856,410 @@ class TaggerTab(ttk.Frame):
             self.files = list_photos(folder)
         except OSError:
             self.files = []
+        self.folder = os.path.normpath(folder)
+        self.states, self.skipped = {}, set()
+        self.crop_boxes = load_crops(self.folder)
         self.i = 0
         if not self.files:
             self.info.config(text="No .jpg files found in that folder.")
-            self.img_label.config(image="")
+            self.original_img = None
+            self.preview.delete("all")
             return
         self.show()
+        self.refresh_states()
+
+    # ---- progress counter and jumping around
+    def update_info(self):
+        if not self.files:
+            return
+        path = self.files[self.i]
+        vals = [self.states.get(p, "untagged") for p in self.files]
+        self.info.config(
+            text=f"Photo {self.i + 1} of {len(self.files)}: {os.path.basename(path)}"
+                 + ("  (ignored)" if self.states.get(path) == "ignored" else "")
+                 + f"     {vals.count('tagged')} tagged, {vals.count('ignored')} "
+                   f"ignored, {vals.count('untagged')} to go")
+
+    def refresh_states(self, paths=None):
+        """Re-read which photos are tagged or ignored (one quick ExifTool run)."""
+        paths = list(paths) if paths is not None else list(self.files)
+        if not paths:
+            return
+        token = self.folder
+
+        def work():
+            try:
+                batch = read_keywords_batch(self.exiftool, paths)
+            except Exception:  # noqa
+                return
+
+            def apply():
+                if token != self.folder:
+                    return
+                for p, names in batch.items():
+                    clean, is_ignored = split_ignore(names)
+                    self.states[p] = ("ignored" if is_ignored
+                                      else "tagged" if clean else "untagged")
+                self.update_info()
+            self.after(0, apply)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def next_untagged(self):
+        n = len(self.files)
+        for step in range(1, n + 1):
+            k = (self.i + step) % n
+            p = self.files[k]
+            if self.states.get(p, "untagged") == "untagged" and p not in self.skipped:
+                self.i = k
+                self.show()
+                return
+        msg = "No untagged photos left."
+        if self.skipped:
+            msg += f" ({len(self.skipped)} skipped this session.)"
+        self.status.config(text=msg)
+
+    def persist_crops(self):
+        if self.folder:
+            save_crops(self.folder, self.crop_boxes)
+
+    def crop_release(self, _event=None):
+        if self.crop_mode:
+            self.persist_crops()
 
     def show(self):
         path = self.files[self.i]
-        self.info.config(
-            text=f"Photo {self.i + 1} of {len(self.files)}: "
-                 f"{os.path.basename(path)}")
+        self.crop_mode = False
+        self._crop_drag_anchor = None
+        self.crop_button.config(text="16:9 Crop")
+        self.preview.config(cursor="crosshair")
+        existing, self.ignored = split_ignore(read_keywords(self.exiftool, path))
+        self.states[path] = ("ignored" if self.ignored
+                             else "tagged" if existing else "untagged")
+        self.update_info()
         if HAVE_PIL:
             try:
                 img = Image.open(path)
-                img.draft("RGB", (self.W * 2, self.H * 2))
-                img = ImageOps.exif_transpose(img)
-                img.thumbnail((self.W, self.H))
-                self.photo = ImageTk.PhotoImage(img)
-                self.img_label.config(image=self.photo, text="")
+                img = ImageOps.exif_transpose(img).convert("RGB")
+                self.original_img = img
+                self.reset_zoom()
             except Exception as e:  # noqa
-                self.img_label.config(image="", text=f"Can't show photo: {e}",
-                                      fg="white")
+                self.original_img = None
+                self.preview.delete("all")
+                self.preview.create_text(
+                    self.W / 2, self.H / 2,
+                    text=f"Can't show photo: {e}", fill="white",
+                    width=self.W - 30)
         else:
-            self.img_label.config(
-                image="", fg="white",
-                text="Photo preview needs Pillow (pip install pillow)")
-        existing = read_keywords(self.exiftool, path)
+            self.original_img = None
+            self.preview.delete("all")
+            self.preview.create_text(
+                self.W / 2, self.H / 2,
+                text="Photo preview needs Pillow (pip install pillow)",
+                fill="white", width=self.W - 30)
         self.var.set(", ".join(existing))
         self.entry.focus_set()
         self.entry.icursor("end")
-        self.status.config(text="Already tagged. Edit or press Enter to keep."
-                           if existing else "")
+        if self.ignored:
+            self.status.config(text="Ignored: Step 2 will leave this photo alone. "
+                               "Save a name to tag it instead.")
+        else:
+            self.status.config(text="Already tagged. Edit or press Enter to keep."
+                               if existing else "")
+
+    # ---- zoomable photo preview and 16:9 crop selection
+    def current_path(self):
+        return self.files[self.i] if self.files and 0 <= self.i < len(self.files) else None
+
+    def crop_rect(self, create=False):
+        """Current 16:9 crop rectangle in oriented image pixels, or None if this
+        photo has no crop. A default centered box is made only when create=True
+        (when you click 16:9 Crop), so untouched photos are never cropped."""
+        if self.original_img is None:
+            return None
+        path = self.current_path()
+        if path and path in self.crop_boxes:
+            return self.crop_boxes[path]
+        if not create:
+            return None
+        iw, ih = self.original_img.size
+        # Largest 16:9 rectangle that fits the photo.
+        if iw / ih > 16 / 9:
+            ch, cw = ih, ih * 16 / 9
+        else:
+            cw, ch = iw, iw * 9 / 16
+        left, top = (iw - cw) / 2, (ih - ch) / 2
+        rect = (left, top, left + cw, top + ch)
+        if path:
+            self.crop_boxes[path] = rect
+        return rect
+
+    def toggle_crop_mode(self):
+        if self.original_img is None:
+            return
+        was_crop_mode = self.crop_mode
+        self.crop_mode = not self.crop_mode
+        self._drag_anchor = None
+        self._crop_drag_anchor = None
+        self.crop_button.config(text="Done Cropping" if self.crop_mode else "16:9 Crop")
+        self.preview.config(cursor="fleur" if self.crop_mode else "crosshair")
+        if self.crop_mode:
+            self.crop_rect(create=True)  # centered starting box for this photo
+        elif was_crop_mode:
+            # Once Done Cropping is clicked, fit the selected 16:9 result in
+            # the preview instead of continuing to show the uncropped portrait.
+            self.persist_crops()
+            self.reset_zoom()
+            return
+        self.render_preview()
+
+    def clear_crop(self):
+        path = self.current_path()
+        if path:
+            self.crop_boxes.pop(path, None)
+            self.persist_crops()
+        self.crop_mode = False
+        self._crop_drag_anchor = None
+        self.crop_button.config(text="16:9 Crop")
+        self.preview.config(cursor="crosshair")
+        self.reset_zoom()
+
+    def draw_crop_overlay(self):
+        """Dim the excluded area while leaving the 16:9 selection fully visible."""
+        rect = self.crop_rect()
+        if rect is None:
+            return
+        l, t, r, b = rect
+        x1, y1 = self.preview_x + l * self.zoom, self.preview_y + t * self.zoom
+        x2, y2 = self.preview_x + r * self.zoom, self.preview_y + b * self.zoom
+        iw, ih = self.original_img.size
+        ix1, iy1 = self.preview_x, self.preview_y
+        ix2, iy2 = ix1 + iw * self.zoom, iy1 + ih * self.zoom
+        # Tk stipple keeps the photo visible underneath the shaded portions.
+        shade = dict(fill="#000000", stipple="gray50", outline="")
+        self.preview.create_rectangle(ix1, iy1, ix2, y1, **shade)
+        self.preview.create_rectangle(ix1, y2, ix2, iy2, **shade)
+        self.preview.create_rectangle(ix1, y1, x1, y2, **shade)
+        self.preview.create_rectangle(x2, y1, ix2, y2, **shade)
+        self.preview.create_rectangle(x1, y1, x2, y2, outline="white", width=2,
+                                      dash=(7, 3))
+        self.preview.create_text(x1 + 8, y1 + 8, anchor="nw", fill="white",
+                                 text="16:9 CROP", font=("TkDefaultFont", 10, "bold"))
+
+    def crop_press(self, event):
+        rect = self.crop_rect()
+        if rect is None:
+            return
+        l, t, r, b = rect
+        px, py = (event.x - self.preview_x) / self.zoom, (event.y - self.preview_y) / self.zoom
+        if l <= px <= r and t <= py <= b:
+            self._crop_drag_anchor = (px, py, rect)
+        else:
+            self._crop_drag_anchor = None
+
+    def crop_drag(self, event):
+        if not self._crop_drag_anchor:
+            return
+        start_x, start_y, rect = self._crop_drag_anchor
+        px, py = (event.x - self.preview_x) / self.zoom, (event.y - self.preview_y) / self.zoom
+        dx, dy = px - start_x, py - start_y
+        l, t, r, b = rect
+        iw, ih = self.original_img.size
+        width, height = r - l, b - t
+        nl = min(max(0, l + dx), iw - width)
+        nt = min(max(0, t + dy), ih - height)
+        path = self.current_path()
+        if path:
+            self.crop_boxes[path] = (nl, nt, nl + width, nt + height)
+        self.render_preview()
+
+    def display_size(self):
+        """Size of what the preview shows: the crop (when set) or the full photo."""
+        rect = None if self.crop_mode else self.crop_rect()
+        if rect:
+            return rect[2] - rect[0], rect[3] - rect[1]
+        return self.original_img.width, self.original_img.height
+
+    def reset_zoom(self, event=None):
+        """Fit what's being shown in the preview window."""
+        if self.original_img is None:
+            return
+        w, h = self.display_size()
+        self.zoom = min(self.W / w, self.H / h)
+        self.preview_x = (self.W - w * self.zoom) / 2
+        self.preview_y = (self.H - h * self.zoom) / 2
+        self.render_preview()
+
+    def render_preview(self):
+        if self.original_img is None:
+            return
+        # Crop mode shows the whole photo with a dimmed overlay. Otherwise show
+        # the crop, if there is one.
+        src = self.original_img
+        if not self.crop_mode:
+            rect = self.crop_rect()
+            if rect:
+                l, t, r, b = (int(round(v)) for v in rect)
+                src = src.crop((l, t, r, b))
+        z = self.zoom
+        if getattr(self, "zoom_label", None) is not None:
+            self.zoom_label.config(text=f"{round(z * 100)}%")
+        self.preview.delete("all")
+        # Only resize the part that's actually on screen. (Resizing the whole
+        # photo at 8x zoom would need gigabytes of memory.)
+        vx1 = max(0.0, -self.preview_x / z)
+        vy1 = max(0.0, -self.preview_y / z)
+        vx2 = min(float(src.width), (self.W - self.preview_x) / z)
+        vy2 = min(float(src.height), (self.H - self.preview_y) / z)
+        if vx2 > vx1 and vy2 > vy1:
+            box = (int(vx1), int(vy1), int(math.ceil(vx2)), int(math.ceil(vy2)))
+            piece = src.crop(box)
+            resampling = getattr(Image, "Resampling", Image)
+            method = resampling.BILINEAR if z > 1 else resampling.LANCZOS
+            piece = piece.resize((max(1, int(round(piece.width * z))),
+                                  max(1, int(round(piece.height * z)))), method)
+            self.preview_photo = ImageTk.PhotoImage(piece)
+            self.preview.create_image(self.preview_x + box[0] * z,
+                                      self.preview_y + box[1] * z,
+                                      image=self.preview_photo, anchor="nw")
+        if self.crop_mode:
+            self.draw_crop_overlay()
+        if getattr(self, "ignored", False):
+            self.preview.create_rectangle(8, 8, 118, 36, fill="#b00020", outline="")
+            self.preview.create_text(63, 22, text="IGNORED", fill="white",
+                                     font=("TkDefaultFont", 12, "bold"))
+
+    def zoom_at(self, x, y, factor):
+        """Zoom around the pointer (or the center when using the buttons)."""
+        if self.original_img is None:
+            return
+        new_zoom = max(0.05, min(8.0, self.zoom * factor))
+        if abs(new_zoom - self.zoom) < 0.0001:
+            return
+        image_x = (x - self.preview_x) / self.zoom
+        image_y = (y - self.preview_y) / self.zoom
+        self.zoom = new_zoom
+        self.preview_x = x - image_x * self.zoom
+        self.preview_y = y - image_y * self.zoom
+        self.render_preview()
+
+    def on_preview_wheel(self, event):
+        if event.delta == 0:
+            return
+        if sys.platform == "darwin":
+            if self.pinch_ok:  # pinch zooms, so scrolling pans
+                self.pan_by(0, event.delta * 8)
+                return "break"
+            n = max(-10, min(10, event.delta))  # bigger swipes zoom faster
+            factor = 1.05 ** n
+        else:
+            factor = 1.2 if event.delta > 0 else 1 / 1.2
+        self.zoom_at(self.preview.canvasx(event.x),
+                     self.preview.canvasy(event.y), factor)
+        return "break"
+
+    def on_preview_hscroll(self, event):
+        if self.pinch_ok and event.delta:
+            self.pan_by(event.delta * 8, 0)
+            return "break"
+
+    def on_touchpad_scroll(self, event):
+        """Newer Tk (8.7 / 9.0, e.g. Homebrew Python) sends trackpad two-finger
+        scrolling as <TouchpadScroll>, not <MouseWheel>."""
+        try:
+            res = self.preview.tk.call("tk::PreciseScrollDeltas", event.delta)
+            dx, dy = (float(v) for v in self.preview.tk.splitlist(res))
+        except Exception:  # noqa
+            return
+        if self.pinch_ok:
+            self.pan_by(dx, dy)
+        elif dy:
+            factor = 1.01 ** max(-40.0, min(40.0, dy))
+            self.zoom_at(self.preview.canvasx(event.x),
+                         self.preview.canvasy(event.y), factor)
+        return "break"
+
+    def pan_by(self, dx, dy):
+        if self.original_img is None or self.crop_mode and self._crop_drag_anchor:
+            return
+        self.preview_x += dx
+        self.preview_y += dy
+        self.render_preview()
+
+    # ---- pinch to zoom (Mac trackpad)
+    def setup_pinch(self):
+        """Tk can't see pinch gestures, so listen for them through macOS itself.
+        Needs: pip install pyobjc-framework-Cocoa. Without it, scrolling zooms.
+        To switch pinch off, add  "pinch": false  to ~/.photo_tagger.json"""
+        self._pinch_accum = 0.0
+        if sys.platform != "darwin" or self.cfg.get("pinch") is False:
+            return
+        try:
+            from AppKit import NSEvent
+        except Exception:  # noqa
+            return
+
+        def handler(event):
+            # Runs inside macOS's own event handling, so it must NOT touch Tk.
+            # It only adds up the pinch amount; a Tk timer applies it below.
+            try:
+                self._pinch_accum += float(event.magnification())
+            except Exception:  # noqa
+                pass
+            return event
+
+        try:
+            self._pinch_handler = handler  # keep a reference alive
+            self._pinch_monitor = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+                1 << 30, handler)  # 30 = NSEventTypeMagnify
+        except Exception:  # noqa
+            self._pinch_monitor = None
+        self.pinch_ok = self._pinch_monitor is not None
+        if self.pinch_ok:
+            self.after(30, self.pinch_poll)
+
+    def pinch_poll(self):
+        try:
+            amount, self._pinch_accum = self._pinch_accum, 0.0
+            if amount:
+                self.on_pinch(amount)
+            self.after(30, self.pinch_poll)
+        except tk.TclError:
+            pass  # window closed
+
+    def on_pinch(self, magnification):
+        if self.original_img is None or not self.preview.winfo_ismapped():
+            return
+        x = self.preview.winfo_pointerx() - self.preview.winfo_rootx()
+        y = self.preview.winfo_pointery() - self.preview.winfo_rooty()
+        if not (0 <= x <= self.W and 0 <= y <= self.H):
+            return
+        factor = max(0.5, min(2.0, 1.0 + magnification * 1.5))
+        self.zoom_at(x, y, factor)
+
+    def zoom_keys(self, factor):
+        if self.original_img is not None:
+            self.zoom_at(self.W / 2, self.H / 2, factor)
+
+    def start_pan(self, event):
+        if self.original_img is not None:
+            if self.crop_mode:
+                self.crop_press(event)
+                self._drag_anchor = None
+            else:
+                self._drag_anchor = (event.x, event.y,
+                                     self.preview_x, self.preview_y)
+
+    def pan_preview(self, event):
+        if self.crop_mode:
+            self.crop_drag(event)
+            return
+        if self._drag_anchor is None:
+            return
+        start_x, start_y, image_x, image_y = self._drag_anchor
+        self.preview_x = image_x + event.x - start_x
+        self.preview_y = image_y + event.y - start_y
+        self.render_preview()
 
     # ---- name buttons
     COLS = 4
@@ -573,13 +1274,14 @@ class TaggerTab(ttk.Frame):
         self.buttons = {}
         for k in range(self.COLS):
             self.btn_frame.columnconfigure(k, weight=1)
-        for name in self.roster:
+        for player in self.roster:
+            name = player["name"]
             v = tk.BooleanVar(value=False)
-            b = ttk.Checkbutton(self.btn_frame, text=name, variable=v,
+            b = ttk.Checkbutton(self.btn_frame, text=player_label(player), variable=v,
                                 style="Toolbutton", width=20,
                                 command=lambda n=name: self.toggle(n))
             self.buttons[name] = (b, v)
-        self.layout_buttons(list(self.roster))
+        self.layout_buttons([p["name"] for p in self.roster])
         self.sync()
 
     def layout_buttons(self, show):
@@ -599,11 +1301,12 @@ class TaggerTab(ttk.Frame):
             v.set(name.lower() in typed)
         # Narrow the buttons while a partial name is being typed
         t = self.token().lower()
-        exact = any(t == n.lower() for n in self.roster)
+        roster_names = [p["name"] for p in self.roster]
+        exact = any(t == n.lower() for n in roster_names)
         if t and not exact:
-            show = [n for n in self.roster if t in n.lower()]
+            show = [n for n in roster_names if t in n.lower()]
         else:
-            show = list(self.roster)
+            show = roster_names
         shown_now = [n for n, (b, _) in self.buttons.items() if b.winfo_manager()]
         if show != shown_now:
             self.layout_buttons(show)
@@ -627,7 +1330,7 @@ class TaggerTab(ttk.Frame):
 
     # ---- actions
     def parse(self):
-        lookup = {n.lower(): n for n in self.roster}
+        lookup = {p["name"].lower(): p["name"] for p in self.roster}
         names = []
         for part in re.split(r"[;,]", self.var.get()):
             part = part.strip()
@@ -638,21 +1341,52 @@ class TaggerTab(ttk.Frame):
         return names
 
     def save_next(self):
-        if not self.files:
+        """Write the selected names to this photo, then advance only on success."""
+        if not self.files or self.saving:
             return
+
         names = self.parse()
         if not names:
-            self.status.config(text="Type a name first, or press Skip.")
+            self.status.config(text="No player selected. Choose a name or press Skip.")
             return
-        ok, err = write_keywords(self.exiftool, self.files[self.i], names)
+
+        path = self.files[self.i]
+        self.saving = True
+        self.status.config(text=f"Saving keywords to {os.path.basename(path)}...")
+        self.update_idletasks()
+
+        try:
+            ok, err = write_keywords(self.exiftool, path, names)
+        except Exception as e:
+            ok, err = False, str(e)
+        finally:
+            self.saving = False
+
         if not ok:
-            self.status.config(text=f"Couldn't save: {err}")
+            self.status.config(text=f"Couldn't save: {err or 'Unknown ExifTool error'}")
             return
+
+        # Verify the write by reading the keywords back before advancing.
+        try:
+            saved_names, _ = split_ignore(read_keywords(self.exiftool, path))
+        except Exception as e:
+            self.status.config(text=f"Saved, but couldn't verify the keywords: {e}")
+            return
+
+        if [n.casefold() for n in saved_names] != [n.casefold() for n in names]:
+            self.status.config(
+                text="ExifTool returned success, but the saved keywords don't "
+                     f"match. Found: {', '.join(saved_names) or '(none)'}. "
+                     "Photo was not advanced.")
+            return
+
         self.prev_names = names
-        lower = {n.lower() for n in self.roster}
+        self.states[path] = "tagged"
+        self.skipped.discard(path)
+        lower = {p["name"].lower() for p in self.roster}
         unknown = [n for n in names if self.roster and n.lower() not in lower]
-        self.advance("Saved." + (f" (not on roster: {', '.join(unknown)})"
-                                 if unknown else ""))
+        self.advance("Saved." + (" No longer ignored." if self.ignored else "") +
+                     (f" (not on roster: {', '.join(unknown)})" if unknown else ""))
 
     def advance(self, msg=""):
         if self.i < len(self.files) - 1:
@@ -664,9 +1398,86 @@ class TaggerTab(ttk.Frame):
             self.status.config(text=(msg + " " if msg else "") +
                                "That was the last photo. Go to step 2.")
 
+    # ---- ignore (Step 2 leaves these photos completely alone)
+    def _mark(self, indices, on):
+        paths = [self.files[k] for k in indices]
+        if not paths:
+            return True
+        self.config(cursor="watch")
+        self.update_idletasks()
+        try:
+            ok, err = set_ignored(self.exiftool, paths, on)
+        finally:
+            self.config(cursor="")
+        if not ok:
+            self.status.config(text=f"Couldn't update: {err or 'ExifTool error'}")
+        elif on:
+            for p in paths:
+                self.states[p] = "ignored"
+            self.update_info()
+        else:
+            self.refresh_states(paths)
+        return ok
+
+    def ignore_here(self):
+        if self.files and self._mark([self.i], True):
+            self.advance("Ignored. Step 2 will leave that photo alone.")
+
+    def ignore_from_here(self):
+        if not self.files:
+            return
+        n = len(self.files) - self.i
+        if n > 1 and not messagebox.askyesno(
+                "Ignore photos",
+                f"Mark {n} photos (this one through the last) as ignored?\n\n"
+                "Step 2 will leave them alone. You can undo this from the "
+                "Ignore menu."):
+            return
+        if self._mark(range(self.i, len(self.files)), True):
+            self.show()
+            self.status.config(text=f"Ignored {n} photo(s), this one through the last.")
+
+    def ignore_before_here(self):
+        if not self.files:
+            return
+        if self.i == 0:
+            self.status.config(text="There are no photos before this one.")
+            return
+        if not messagebox.askyesno(
+                "Ignore photos",
+                f"Mark the {self.i} photos before this one as ignored?\n\n"
+                "Step 2 will leave them alone. You can undo this from the "
+                "Ignore menu."):
+            return
+        n = self.i
+        if self._mark(range(0, self.i), True):
+            self.show()
+            self.status.config(text=f"Ignored the {n} photo(s) before this one.")
+
+    def unignore_here(self):
+        if self.files and self._mark([self.i], False):
+            self.show()
+            self.status.config(text="No longer ignored.")
+
+    def unignore_all(self):
+        if not self.files:
+            return
+        if not messagebox.askyesno(
+                "Stop ignoring",
+                f"Remove the ignore mark from all {len(self.files)} photos in "
+                "this folder?"):
+            return
+        if self._mark(range(len(self.files)), False):
+            self.show()
+            self.status.config(text="Removed the ignore mark from every photo.")
+
     def skip(self):
-        if self.files:
-            self.advance()
+        """Discard the current unsaved selection and move on without writing."""
+        if self.files and not self.saving:
+            self.var.set("")
+            self._drag_anchor = None
+            self.skipped.add(self.files[self.i])
+            self.advance("Skipped. No keywords were written.")
 
     def back(self):
         if self.files and self.i > 0:
@@ -680,13 +1491,16 @@ class TaggerTab(ttk.Frame):
             self.entry.icursor("end")
 
 
-def build_rename_tab(parent, exiftool, folder_var, sport_var, team_var):
+def build_rename_tab(parent, exiftool, folder_var, sport_var, team_var, cfg, tagger):
     """Step 2: caption, headline, and rename."""
     pad = {"padx": 10, "pady": 4}
     opp_var, date_var = tk.StringVar(), tk.StringVar()
+    photographer_var = tk.StringVar(value=cfg.get("photographer", ""))
+    mark_done_var = tk.BooleanVar(value=bool(cfg.get("mark_done", False)))
 
-    ttk.Label(parent, text="Uses the player names saved in step 1. Tagged "
-              "copies go into a 'Tagged' folder.").pack(anchor="w", **pad)
+    ttk.Label(parent, text="Uses the player names saved in step 1. Photos marked "
+              "Ignored are left alone. Tagged copies go into a 'Tagged' folder.",
+              wraplength=780).pack(anchor="w", **pad)
     ttk.Label(parent, text="Your team or school name (e.g. FHU)"
               ).pack(anchor="w", **pad)
     ttk.Entry(parent, textvariable=team_var).pack(fill="x", **pad)
@@ -697,6 +1511,11 @@ def build_rename_tab(parent, exiftool, folder_var, sport_var, team_var):
     ttk.Entry(parent, textvariable=opp_var).pack(fill="x", **pad)
     ttk.Label(parent, text="Date (e.g. October 3, 2026)").pack(anchor="w", **pad)
     ttk.Entry(parent, textvariable=date_var).pack(fill="x", **pad)
+    ttk.Label(parent, text="Photographer (written to Copyright metadata)").pack(anchor="w", **pad)
+    ttk.Entry(parent, textvariable=photographer_var).pack(fill="x", **pad)
+    ttk.Checkbutton(parent, variable=mark_done_var,
+                    text="When finished, mark these photos as ignored (so the next "
+                         "game in this folder skips them)").pack(anchor="w", **pad)
 
     logbox = tk.Text(parent, height=14, state="disabled")
     run_btn = ttk.Button(parent, text="Tag and rename photos")
@@ -710,13 +1529,19 @@ def build_rename_tab(parent, exiftool, folder_var, sport_var, team_var):
         parent.after(0, _w)
 
     def finished():
-        parent.after(0, lambda: run_btn.config(state="normal"))
+        def _f():
+            run_btn.config(state="normal")
+            tagger.refresh_states()
+        parent.after(0, _f)
 
     def go():
         folder = folder_var.get().strip()
         team = team_var.get().strip()
         sport, opp, date = (sport_var.get().strip(), opp_var.get().strip(),
                             date_var.get().strip())
+        photographer = photographer_var.get().strip()
+        cfg["photographer"] = photographer
+        save_config(cfg)
         if not (folder and team and sport and opp and date):
             messagebox.showwarning(
                 "Missing info",
@@ -725,13 +1550,73 @@ def build_rename_tab(parent, exiftool, folder_var, sport_var, team_var):
         if not os.path.isdir(folder):
             messagebox.showwarning("Folder not found", folder)
             return
+        mark_done = bool(mark_done_var.get())
+        cfg["mark_done"] = mark_done
+        save_config(cfg)
+        roster = [normalize_player(p) for p in cfg.get("rosters", {}).get(sport, [])]
+        player_numbers = {p["name"].casefold(): p["number"]
+                          for p in roster if p["name"] and p["number"]}
+        roster_names = {p["name"].casefold() for p in roster if p["name"]}
+        crop_boxes = dict(tagger.crop_boxes)
         run_btn.config(state="disabled")
         logbox.config(state="normal")
         logbox.delete("1.0", "end")
         logbox.config(state="disabled")
-        threading.Thread(target=process,
-                         args=(exiftool, folder, team, sport, opp, date, log, finished),
-                         daemon=True).start()
+        log("Checking photos...")
+
+        def check():
+            try:
+                stats = scan_folder(exiftool, folder, team, sport, opp, date,
+                                    roster_names, crop_boxes, player_numbers)
+            except Exception as e:  # noqa
+                log(f"Couldn't check the folder: {e}")
+                finished()
+                return
+            parent.after(0, lambda: confirm(stats))
+
+        def confirm(stats):
+            todo = stats["tagged"] + stats["untagged"]
+            if todo == 0:
+                messagebox.showinfo(
+                    "Nothing to do",
+                    f"All {stats['total']} photos are ignored or there are no "
+                    "photos in the folder.")
+                log("Nothing to do.")
+                finished()
+                return
+            lines = [f"{stats['total']} photos in this folder:",
+                     f"   {stats['tagged']} will be tagged and renamed"]
+            if stats["untagged"]:
+                lines.append(f"   {stats['untagged']} have no player name "
+                             "(they get the generic caption)")
+            if stats["ignored"]:
+                lines.append(f"   {stats['ignored']} are ignored and left alone")
+            if stats["crops"]:
+                lines.append(f"   {stats['crops']} will be cropped to 16:9 (1920x1080)")
+            if stats["unknown"]:
+                shown = ", ".join(stats["unknown"][:8])
+                more = len(stats["unknown"]) - 8
+                lines += ["", f"Not on the {sport} roster (typos?): {shown}"
+                              + (f" and {more} more" if more > 0 else "")]
+            if stats["sample"]:
+                orig, newname, headline, caption = stats["sample"]
+                lines += ["", f"Example, first photo ({orig}):",
+                          f"   File: {newname}", f"   Caption: {caption}"]
+            if mark_done:
+                lines += ["", "Afterwards, the original photos will be marked as "
+                              "ignored."]
+            lines += ["", "Go ahead?"]
+            if not messagebox.askyesno("Ready to tag?", "\n".join(lines)):
+                log("Cancelled. Nothing was changed.")
+                finished()
+                return
+            threading.Thread(
+                target=process,
+                args=(exiftool, folder, team, sport, opp, date, photographer,
+                      crop_boxes, player_numbers, mark_done, log, finished),
+                daemon=True).start()
+
+        threading.Thread(target=check, daemon=True).start()
 
     run_btn.config(command=go)
     run_btn.pack(pady=8)
@@ -777,7 +1662,9 @@ def main():
 
     tagger = TaggerTab(tab1, exiftool, cfg, sport_var)
     tagger.pack(fill="both", expand=True)
-    build_rename_tab(tab2, exiftool, folder_var, sport_var, team_var)
+    build_rename_tab(tab2, exiftool, folder_var, sport_var, team_var, cfg, tagger)
+    nb.bind("<<NotebookTabChanged>>",
+            lambda e: tagger.refresh_states() if nb.index("current") == 0 else None)
     sport_var.trace_add("write", remember_sport)
 
     def remember_team(*_):

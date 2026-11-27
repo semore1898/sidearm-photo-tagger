@@ -7,6 +7,9 @@
 #   2. Double-click it to unpack it
 #   3. Rename the unpacked folder to:  exiftool_bundle
 #      (it should contain a file named "exiftool" and a folder named "lib")
+#
+# Optional app icon: put a square PNG named  icon.png  (1024 x 1024 is best)
+# or a ready-made  icon.icns  next to this script.
 
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -33,12 +36,35 @@ cp "$HERE/exiftool_bundle/exiftool" "$WORK/exiftool_bundle/"
 cp -R "$HERE/exiftool_bundle/lib" "$WORK/exiftool_bundle/"
 cd "$WORK"
 
+# ---- App icon (optional)
+ICON_ARGS=()
+if [ -f "$HERE/icon.icns" ]; then
+  cp "$HERE/icon.icns" "$WORK/icon.icns"
+elif [ -f "$HERE/icon.png" ]; then
+  echo "Making app icon from icon.png ..."
+  mkdir "$WORK/icon.iconset"
+  for size in 16 32 128 256 512; do
+    sips -z $size $size "$HERE/icon.png" \
+      --out "$WORK/icon.iconset/icon_${size}x${size}.png" >/dev/null
+    sips -z $((size * 2)) $((size * 2)) "$HERE/icon.png" \
+      --out "$WORK/icon.iconset/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$WORK/icon.iconset" -o "$WORK/icon.icns"
+else
+  echo "No icon.png or icon.icns found next to the script; using the default icon."
+fi
+if [ -f "$WORK/icon.icns" ]; then
+  ICON_ARGS=(--icon "$WORK/icon.icns")
+fi
+
 python3 -m venv venv
 source venv/bin/activate
-pip install --quiet --upgrade pip pyinstaller pillow certifi
+pip install --quiet --upgrade pip pyinstaller pillow certifi pyobjc-framework-Cocoa
 
 pyinstaller --noconfirm --clean --windowed \
   --name "Photo Tagger" \
+  "${ICON_ARGS[@]}" \
+  --hidden-import AppKit \
   --add-data "exiftool_bundle:exiftool_bundle" \
   photo_tagger.py
 
@@ -48,6 +74,28 @@ mkdir -p "$HERE/dist"
 rm -rf "$HERE/dist/Photo Tagger.app"
 cp -R "dist/Photo Tagger.app" "$HERE/dist/"
 
+# ---- Installers (pkgbuild and hdiutil come with macOS)
+# Optional: to sign the installer, run with your certificate name, e.g.
+#   INSTALLER_SIGN="Developer ID Installer: Your Name (TEAMID)" bash build_mac_app.sh
+PKG_VERSION="${VERSION:-1.0}"   # GitHub builds pass the release tag, e.g. v1.2
+PKG_VERSION="${PKG_VERSION#v}"
+SIGN_ARGS=()
+if [ -n "$INSTALLER_SIGN" ]; then
+  SIGN_ARGS=(--sign "$INSTALLER_SIGN")
+fi
+pkgbuild --component "$HERE/dist/Photo Tagger.app" \
+  --install-location /Applications \
+  --identifier io.github.phototagger \
+  --version "$PKG_VERSION" \
+  "${SIGN_ARGS[@]}" \
+  "$HERE/dist/Photo Tagger.pkg"
+
+hdiutil create -volname "Photo Tagger" \
+  -srcfolder "$HERE/dist/Photo Tagger.app" \
+  -ov -format UDZO "$HERE/dist/Photo Tagger.dmg" >/dev/null
+
 echo
-echo "Done. Your app is in:  $HERE/dist/Photo Tagger.app"
-echo "Drag it into Applications (or the Dock)."
+echo "Done. Files are in:  $HERE/dist"
+echo "  Photo Tagger.app  (the app itself)"
+echo "  Photo Tagger.pkg  (double-click installer)"
+echo "  Photo Tagger.dmg  (drag-to-Applications disk image)"
