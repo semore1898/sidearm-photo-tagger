@@ -79,47 +79,49 @@ jobs:
 
       
 
+
       - name: Download ExifTool
         shell: pwsh
         run: |
           $ver = $env:EXIFTOOL_FALLBACK_VERSION
-          $url = "https://downloads.sourceforge.net/project/exiftool/exiftool-${ver}_64.zip"
+          $url = "https://oliverbetz.de/cms/files/Artikel/ExifTool-for-Windows/exiftool-${ver}_64.zip"
 
-          Write-Host "Downloading ExifTool $ver from $url"
+          Write-Host "Downloading ExifTool $ver"
 
-          curl.exe --fail --location --show-error `
-            --retry 3 --retry-all-errors `
-            --user-agent "Mozilla/5.0" `
-            --output exiftool.zip $url
+          curl.exe -fL --retry 3 --retry-all-errors `
+            -o exiftool.zip $url
 
           if ($LASTEXITCODE -ne 0) {
-            throw "ExifTool download failed: curl exit code $LASTEXITCODE"
+            throw "ExifTool download failed: $LASTEXITCODE"
           }
 
           if ((Get-Item exiftool.zip).Length -lt 1000000) {
-            throw "Downloaded file is too small to be a valid ExifTool archive."
+            throw "Invalid ExifTool ZIP download."
           }
 
           Expand-Archive exiftool.zip -DestinationPath exiftool_zip
 
-          $exe = Get-ChildItem exiftool_zip -Recurse -Filter "exiftool(-k).exe" |
+          $exe = Get-ChildItem exiftool_zip -Recurse -Filter "exiftool.exe" |
             Select-Object -First 1
 
           if (-not $exe) {
-            throw "ExifTool executable not found in archive."
+            throw "exiftool.exe not found."
           }
 
           Copy-Item $exe.FullName exiftool.exe
 
-          $files = Join-Path $exe.DirectoryName "exiftool_files"
+          $files = Get-ChildItem exiftool_zip -Recurse -Directory |
+            Where-Object { $_.Name -eq "exiftool_files" } |
+            Select-Object -First 1
 
-          if (-not (Test-Path $files)) {
-            throw "ExifTool support folder not found."
+          if (-not $files) {
+            throw "exiftool_files folder not found."
           }
 
-          Copy-Item $files exiftool_files -Recurse
+          Copy-Item $files.FullName exiftool_files -Recurse
 
-          Write-Host "ExifTool downloaded and installed successfully."
+          Write-Host "ExifTool successfully installed."
+
 
 
 
