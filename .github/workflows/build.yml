@@ -78,26 +78,26 @@ jobs:
           python-version: "3.12"
 
       
+
       - name: Download ExifTool
         shell: pwsh
         run: |
           $ver = $env:EXIFTOOL_FALLBACK_VERSION
+          $url = "https://downloads.sourceforge.net/project/exiftool/exiftool-${ver}_64.zip"
 
-          try {
-            $response = Invoke-WebRequest `
-              -Uri "https://downloads.sourceforge.net/project/exiftool/exiftool-${ver}_64.zip" `
-              -OutFile exiftool.zip `
-              -PassThru `
-              -MaximumRedirection 10
+          Write-Host "Downloading ExifTool $ver from $url"
 
-            if (-not (Test-Path exiftool.zip) -or (Get-Item exiftool.zip).Length -lt 100000) {
-              throw "Downloaded ExifTool ZIP is missing or unexpectedly small."
-            }
+          curl.exe --fail --location --show-error `
+            --retry 3 --retry-all-errors `
+            --user-agent "Mozilla/5.0" `
+            --output exiftool.zip $url
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "ExifTool download failed: curl exit code $LASTEXITCODE"
           }
-          catch {
-            Write-Host "ExifTool download failed:"
-            Write-Host $_.Exception.Message
-            throw
+
+          if ((Get-Item exiftool.zip).Length -lt 1000000) {
+            throw "Downloaded file is too small to be a valid ExifTool archive."
           }
 
           Expand-Archive exiftool.zip -DestinationPath exiftool_zip
@@ -106,11 +106,21 @@ jobs:
             Select-Object -First 1
 
           if (-not $exe) {
-            throw "ExifTool executable was not found in the downloaded archive."
+            throw "ExifTool executable not found in archive."
           }
 
           Copy-Item $exe.FullName exiftool.exe
-          Copy-Item (Join-Path $exe.DirectoryName "exiftool_files") exiftool_files -Recurse
+
+          $files = Join-Path $exe.DirectoryName "exiftool_files"
+
+          if (-not (Test-Path $files)) {
+            throw "ExifTool support folder not found."
+          }
+
+          Copy-Item $files exiftool_files -Recurse
+
+          Write-Host "ExifTool downloaded and installed successfully."
+
 
 
       - name: Install build tools
