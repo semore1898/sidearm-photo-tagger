@@ -1045,32 +1045,87 @@ class TaggerTab(ttk.Frame):
                                       dash=(7, 3))
         self.preview.create_text(x1 + 8, y1 + 8, anchor="nw", fill="white",
                                  text="16:9 CROP", font=("TkDefaultFont", 10, "bold"))
+        # Four visible corner grips. Drag any corner to resize/zoom the crop;
+        # the opposite corner stays fixed and the 16:9 ratio is preserved.
+        grip = 7
+        for gx, gy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
+            self.preview.create_rectangle(
+                gx - grip, gy - grip, gx + grip, gy + grip,
+                fill="white", outline="#333333", width=1)
 
     def crop_press(self, event):
         rect = self.crop_rect()
         if rect is None:
             return
         l, t, r, b = rect
-        px, py = (event.x - self.preview_x) / self.zoom, (event.y - self.preview_y) / self.zoom
+        # Hit-test the corner grips in screen coordinates so they remain easy
+        # to grab regardless of the current preview zoom.
+        x1, y1 = self.preview_x + l * self.zoom, self.preview_y + t * self.zoom
+        x2, y2 = self.preview_x + r * self.zoom, self.preview_y + b * self.zoom
+        hit_radius = 14
+        corners = {
+            "tl": (x1, y1), "tr": (x2, y1),
+            "bl": (x1, y2), "br": (x2, y2),
+        }
+        for corner, (cx, cy) in corners.items():
+            if abs(event.x - cx) <= hit_radius and abs(event.y - cy) <= hit_radius:
+                self._crop_drag_anchor = ("resize", corner, rect)
+                return
+        px = (event.x - self.preview_x) / self.zoom
+        py = (event.y - self.preview_y) / self.zoom
         if l <= px <= r and t <= py <= b:
-            self._crop_drag_anchor = (px, py, rect)
+            self._crop_drag_anchor = ("move", px, py, rect)
         else:
             self._crop_drag_anchor = None
 
     def crop_drag(self, event):
         if not self._crop_drag_anchor:
             return
-        start_x, start_y, rect = self._crop_drag_anchor
-        px, py = (event.x - self.preview_x) / self.zoom, (event.y - self.preview_y) / self.zoom
-        dx, dy = px - start_x, py - start_y
-        l, t, r, b = rect
         iw, ih = self.original_img.size
-        width, height = r - l, b - t
-        nl = min(max(0, l + dx), iw - width)
-        nt = min(max(0, t + dy), ih - height)
+        mode = self._crop_drag_anchor[0]
+
+        if mode == "move":
+            _, start_x, start_y, rect = self._crop_drag_anchor
+            px = (event.x - self.preview_x) / self.zoom
+            py = (event.y - self.preview_y) / self.zoom
+            dx, dy = px - start_x, py - start_y
+            l, t, r, b = rect
+            width, height = r - l, b - t
+            nl = min(max(0, l + dx), iw - width)
+            nt = min(max(0, t + dy), ih - height)
+            updated = (nl, nt, nl + width, nt + height)
+        else:
+            _, corner, rect = self._crop_drag_anchor
+            l, t, r, b = rect
+            # The corner opposite the dragged handle remains anchored.
+            anchors = {
+                "tl": (r, b, -1, -1),
+                "tr": (l, b, 1, -1),
+                "bl": (r, t, -1, 1),
+                "br": (l, t, 1, 1),
+            }
+            ax, ay, sx, sy = anchors[corner]
+            px = (event.x - self.preview_x) / self.zoom
+            py = (event.y - self.preview_y) / self.zoom
+            raw_w = abs(px - ax)
+            raw_h = abs(py - ay)
+            # Use the stronger movement axis, then derive the other dimension
+            # from 16:9. Clamp to the available image area on both axes.
+            width = max(raw_w, raw_h * (16 / 9))
+            max_w = min(
+                ax if sx < 0 else iw - ax,
+                (ay if sy < 0 else ih - ay) * (16 / 9),
+            )
+            min_w = min(max_w, max(40.0, min(iw, ih) * 0.03))
+            width = min(max(width, min_w), max_w)
+            height = width * 9 / 16
+            nl = ax - width if sx < 0 else ax
+            nt = ay - height if sy < 0 else ay
+            updated = (nl, nt, nl + width, nt + height)
+
         path = self.current_path()
         if path:
-            self.crop_boxes[path] = (nl, nt, nl + width, nt + height)
+            self.crop_boxes[path] = updated
         self.render_preview()
 
     def display_size(self):
