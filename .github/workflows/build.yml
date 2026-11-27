@@ -77,19 +77,41 @@ jobs:
         with:
           python-version: "3.12"
 
+      
       - name: Download ExifTool
         shell: pwsh
         run: |
           $ver = $env:EXIFTOOL_FALLBACK_VERSION
-          try { $ver = (Invoke-WebRequest -UseBasicParsing https://exiftool.org/ver.txt).Content.ToString().Trim() } catch {}
-          Write-Host "Using ExifTool $ver"
-          Invoke-WebRequest -UseBasicParsing -UserAgent "Mozilla/5.0" `
-            -Uri "https://downloads.sourceforge.net/project/exiftool/exiftool-${ver}_64.zip"
-            -OutFile exiftool.zip
+
+          try {
+            $response = Invoke-WebRequest `
+              -Uri "https://downloads.sourceforge.net/project/exiftool/exiftool-${ver}_64.zip" `
+              -OutFile exiftool.zip `
+              -PassThru `
+              -MaximumRedirection 10
+
+            if (-not (Test-Path exiftool.zip) -or (Get-Item exiftool.zip).Length -lt 100000) {
+              throw "Downloaded ExifTool ZIP is missing or unexpectedly small."
+            }
+          }
+          catch {
+            Write-Host "ExifTool download failed:"
+            Write-Host $_.Exception.Message
+            throw
+          }
+
           Expand-Archive exiftool.zip -DestinationPath exiftool_zip
-          $exe = Get-ChildItem exiftool_zip -Recurse -Filter "exiftool(-k).exe" | Select-Object -First 1
+
+          $exe = Get-ChildItem exiftool_zip -Recurse -Filter "exiftool(-k).exe" |
+            Select-Object -First 1
+
+          if (-not $exe) {
+            throw "ExifTool executable was not found in the downloaded archive."
+          }
+
           Copy-Item $exe.FullName exiftool.exe
           Copy-Item (Join-Path $exe.DirectoryName "exiftool_files") exiftool_files -Recurse
+
 
       - name: Install build tools
         run: pip install pyinstaller pillow certifi
