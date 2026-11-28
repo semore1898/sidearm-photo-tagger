@@ -17,9 +17,11 @@ photo preview, and ExifTool (https://exiftool.org).
 Works on Mac and Windows.
 """
 
+import hashlib
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -29,6 +31,8 @@ import tempfile
 import threading
 import tkinter as tk
 import urllib.request
+import webbrowser
+import zipfile
 from html.parser import HTMLParser
 from tkinter import filedialog, messagebox, ttk
 
@@ -37,6 +41,11 @@ try:
     HAVE_PIL = True
 except ImportError:
     HAVE_PIL = False
+
+APP_VERSION = "dev"   # the GitHub build replaces this with the release number
+# Where new versions are published, as "owner/repo" (the part of your repo's web
+# address after github.com/). Leave the placeholder to switch update checks off.
+UPDATE_REPO = "semore1898/sidearm-photo-tagger"
 
 MATCH_SPORTS = {"volleyball", "tennis", "soccer"}
 SPORTS = [
@@ -150,6 +159,11 @@ def read_keywords_batch(exiftool, paths):
 
 
 IGNORE_TAG = "_ignore"  # keyword that tells Step 2 to leave a photo alone
+TEAM_TAG = "Team"       # keyword for a team photo: generic caption and file name
+
+
+def is_team_name(name):
+    return name.casefold() == TEAM_TAG.casefold()
 
 
 def split_ignore(names):
@@ -223,6 +237,7 @@ def build_texts(names, team, sport, opponent, date, player_numbers):
     """Headline, caption and file-name base for one photo.
     Returns (headline, caption, base, generic) where generic means no player name."""
     noun = "match" if is_match_sport(sport) else "game"
+    names = [n for n in names if not is_team_name(n)]
     handles = [handle(n) for n in names if handle(n)]
     if handles:
         headline = " ".join(handles)
@@ -231,7 +246,7 @@ def build_texts(names, team, sport, opponent, date, player_numbers):
                    f"{opponent} on {date}")
         return headline, caption, f"{'-'.join(handles)}-vs-{slug(opponent)}", False
     caption = f"{team} {sport.lower()} in action against {opponent} on {date}"
-    return "", caption, f"{slug(team)}-{slug(sport)}-vs-{slug(opponent)}", True
+    return "", caption, f"team-vs-{slug(opponent)}", True
 
 
 def slug(text):
@@ -272,7 +287,7 @@ def process(exiftool, folder, team, sport, opponent, date, photographer, crop_bo
             headline, caption, base, generic = build_texts(
                 names, team, sport, opponent, date, player_numbers)
             if generic:
-                log(f"No keyword on {f} (used generic caption)")
+                log(f"No player on {f} (used generic caption)")
                 skipped += 1
             count = used.get(base, 0) + 1
             used[base] = count
@@ -343,7 +358,7 @@ def process(exiftool, folder, team, sport, opponent, date, photographer, crop_bo
             log(f"\nMarked {len(processed)} original photo(s) as ignored so the "
                 "next game skips them." if good else
                 f"\nCouldn't mark the originals as ignored: {err}")
-        log(f"\nDone. {ok} tagged ({skipped} had no keyword and got the "
+        log(f"\nDone. {ok} tagged ({skipped} had no player name and got the "
             f"generic caption). {ignored} ignored.\nSaved in: {out}")
     except Exception as e:  # noqa
         log(f"Unexpected error: {e}")
@@ -582,8 +597,8 @@ def scan_folder(exiftool, folder, team, sport, opponent, date, roster_names,
              for f in sorted(os.listdir(folder))
              if os.path.splitext(f)[1].lower() in EXTS and not f.startswith(".")]
     batch = read_keywords_batch(exiftool, files)
-    stats = dict(total=len(files), tagged=0, untagged=0, ignored=0, crops=0,
-                 unknown=[], sample=None)
+    stats = dict(total=len(files), tagged=0, team=0, untagged=0, ignored=0,
+                 crops=0, unknown=[], sample=None)
     for src in files:
         names = batch.get(src)
         if names is None:
@@ -592,11 +607,12 @@ def scan_folder(exiftool, folder, team, sport, opponent, date, roster_names,
         if is_ignored:
             stats["ignored"] += 1
             continue
-        stats["tagged" if clean else "untagged"] += 1
+        players = [n for n in clean if not is_team_name(n)]
+        stats["tagged" if players else "team" if clean else "untagged"] += 1
         if src in crop_boxes:
             stats["crops"] += 1
         if roster_names:
-            for n in clean:
+            for n in players:
                 if n.casefold() not in roster_names and n not in stats["unknown"]:
                     stats["unknown"].append(n)
         if stats["sample"] is None:
@@ -604,6 +620,210 @@ def scan_folder(exiftool, folder, team, sport, opponent, date, roster_names,
                                          player_numbers)
             stats["sample"] = (os.path.basename(src), f"{base}.jpg", h, c)
     return stats
+
+
+# ----------------------------------------------------------------- updates
+def update_enabled():
+    return "/" in UPDATE_REPO and not UPDATE_REPO.startswith("your-github-username")
+
+
+def ssl_context():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:  # noqa
+        return ssl.create_default_context()
+
+
+def version_tuple(text):
+    return [int(n) for n in re.findall(r"\d+", text)] or [0]
+
+
+def is_newer(remote, local):
+    a, b = version_tuple(remote), version_tuple(local)
+    n = max(len(a), len(b))
+    return a + [0] * (n - len(a)) > b + [0] * (n - len(b))
+
+
+def latest_release(repo):
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        headers={"User-Agent": "PhotoTagger",
+                 "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=15, context=ssl_context()) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def pick_asset(release):
+    """The file in the release that matches this computer (and this app's chip)."""
+    assets = release.get("assets") or []
+    if sys.platform == "darwin":
+        arch = "apple-silicon" if platform.machine() == "arm64" else "intel"
+        for ext in (".pkg", ".dmg"):
+            for a in assets:
+                name = a.get("name", "")
+                if name.endswith(ext) and f"-mac-{arch}" in name:
+                    return a
+    elif os.name == "nt":
+        for a in assets:
+            if a.get("name", "").endswith("-windows.zip"):
+                return a
+    return None
+
+
+def download_asset(asset, repo, dest_dir, progress=None):
+    """Download a release file into dest_dir, checking its checksum when GitHub
+    provides one. Only downloads from this repo's own release page."""
+    url = asset.get("browser_download_url", "")
+    if not url.startswith(f"https://github.com/{repo}/releases/download/"):
+        raise ValueError("The download address isn't on the project's release page.")
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, os.path.basename(asset["name"]))
+    part = dest + ".part"
+    sha = hashlib.sha256()
+    req = urllib.request.Request(url, headers={"User-Agent": "PhotoTagger"})
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=ssl_context()) as r, \
+                open(part, "wb") as f:
+            total = int(r.headers.get("Content-Length") or asset.get("size") or 0)
+            done = 0
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                sha.update(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(done, total)
+        digest = str(asset.get("digest") or "")
+        if digest.startswith("sha256:") and digest[7:].lower() != sha.hexdigest():
+            raise ValueError("The download didn't match its checksum, so it was discarded.")
+        os.replace(part, dest)
+    finally:
+        if os.path.exists(part):
+            os.unlink(part)
+    return dest
+
+
+def open_download(path):
+    """Mac: open the installer. Windows: unzip beside the zip and open the folder."""
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    elif os.name == "nt":
+        folder = os.path.splitext(path)[0]
+        with zipfile.ZipFile(path) as z:
+            z.extractall(folder)
+        os.startfile(folder)  # noqa
+        return folder
+    return path
+
+
+def show_update_dialog(root, release, cfg):
+    tag = release.get("tag_name", "")
+    win = tk.Toplevel(root)
+    win.title("Update available")
+    win.geometry("520x420")
+    win.transient(root)
+    ttk.Label(win, text=f"Photo Tagger {tag} is available.\nYou have version "
+              f"{APP_VERSION}.", font=("", 13, "bold")).pack(anchor="w", padx=14,
+                                                              pady=(14, 6))
+    notes = tk.Text(win, height=10, wrap="word")
+    notes.pack(fill="both", expand=True, padx=14)
+    body = (release.get("body") or "").strip() or "(No release notes.)"
+    notes.insert("1.0", body[:1500])
+    notes.config(state="disabled")
+    status = ttk.Label(win, text="", wraplength=480)
+    status.pack(anchor="w", padx=14, pady=(8, 2))
+    bar = ttk.Progressbar(win, mode="determinate", maximum=100)
+    row = ttk.Frame(win)
+    row.pack(pady=10)
+
+    def finish_ok(msg):
+        status.config(text=msg)
+        bar.pack_forget()
+        close_btn.config(state="normal")
+
+    def start():
+        asset = pick_asset(release)
+        if asset is None:
+            webbrowser.open(release.get("html_url", f"https://github.com/{UPDATE_REPO}/releases"))
+            win.destroy()
+            return
+        for b in (dl_btn, later_btn, skip_btn):
+            b.config(state="disabled")
+        bar.pack(fill="x", padx=14, pady=(0, 4))
+        status.config(text="Downloading...")
+
+        def progress(done, total):
+            if total:
+                root.after(0, lambda: bar.config(value=done * 100 / total))
+
+        def work():
+            try:
+                dest = download_asset(asset, UPDATE_REPO,
+                                      os.path.join(os.path.expanduser("~"), "Downloads"),
+                                      progress)
+                where = open_download(dest)
+                if sys.platform == "darwin":
+                    msg = ("Downloaded. The installer is opening. Quit Photo Tagger "
+                           "before you finish installing.")
+                else:
+                    msg = (f"Downloaded and unzipped to:\n{where}\nClose Photo Tagger "
+                           "and run the new one from that folder.")
+            except Exception as e:  # noqa
+                msg = f"Couldn't download the update: {e}"
+            root.after(0, lambda: finish_ok(msg))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def skip_version():
+        cfg["skip_version"] = tag
+        save_config(cfg)
+        win.destroy()
+
+    dl_btn = ttk.Button(row, text="Download and install", command=start)
+    dl_btn.pack(side="left", padx=4)
+    later_btn = ttk.Button(row, text="Later", command=win.destroy)
+    later_btn.pack(side="left", padx=4)
+    skip_btn = ttk.Button(row, text="Skip this version", command=skip_version)
+    skip_btn.pack(side="left", padx=4)
+    close_btn = ttk.Button(row, text="Close", command=win.destroy, state="disabled")
+    close_btn.pack(side="left", padx=4)
+
+
+def check_for_updates(root, cfg, manual=False):
+    """Ask GitHub for the newest release, in the background."""
+    if APP_VERSION == "dev":
+        if manual:
+            messagebox.showinfo("Updates", "This is a development copy, so there's "
+                                "nothing to compare. Updates work in the installed app.")
+        return
+    if not update_enabled():
+        if manual:
+            messagebox.showinfo("Updates", "Update checking isn't set up: set "
+                                "UPDATE_REPO near the top of photo_tagger.py.")
+        return
+
+    def note(title, text):
+        if manual:
+            root.after(0, lambda: messagebox.showinfo(title, text))
+
+    def work():
+        try:
+            release = latest_release(UPDATE_REPO)
+        except Exception as e:  # noqa
+            note("Updates", f"Couldn't check for updates: {e}")
+            return
+        tag = release.get("tag_name", "")
+        if not is_newer(tag, APP_VERSION):
+            note("Updates", f"You're up to date (version {APP_VERSION}).")
+            return
+        if not manual and cfg.get("skip_version") == tag:
+            return
+        root.after(0, lambda: show_update_dialog(root, release, cfg))
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 def list_photos(folder):
@@ -614,7 +834,16 @@ def list_photos(folder):
 
 class TaggerTab(ttk.Frame):
     """Step 1: look at each photo and type the player name(s)."""
-    W, H = 820, 460
+
+    @property
+    def W(self):  # current width of the photo preview
+        w = self.preview.winfo_width()
+        return w if w > 1 else 820
+
+    @property
+    def H(self):  # current height of the photo preview
+        h = self.preview.winfo_height()
+        return h if h > 1 else 460
 
     def __init__(self, parent, exiftool, cfg, sport_var):
         super().__init__(parent)
@@ -628,7 +857,14 @@ class TaggerTab(ttk.Frame):
         self.ignored = False
         self.folder = ""
         self.states = {}       # path -> "tagged" | "untagged" | "ignored"
-        self.skipped = set()   # photos you pressed Skip on this session
+        self.fitted = True     # preview is "fit to window" (re-fits when resized)
+        self._resize_job = None
+        self._sash_ready = False
+        self.cols = 4          # columns in the name table (changes with window width)
+        self._shown = []
+        self.team_btn = None
+        self.team_var = tk.BooleanVar(value=False)
+        self.cell_w = self.calc_cell_width()
 
         srow = ttk.Frame(self)
         srow.pack(fill="x", padx=10, pady=(8, 2))
@@ -641,17 +877,27 @@ class TaggerTab(ttk.Frame):
                    command=self.edit_roster).pack(side="right")
         sport_var.trace_add("write", lambda *a: self.load_roster())
 
-        self.info = ttk.Label(self, text="Choose a photo folder above.")
-        self.info.pack(anchor="w", padx=10, pady=(4, 2))
+        # Two panes with a draggable bar between them: photo on top, names below.
+        self.paned = tk.PanedWindow(self, orient="vertical", sashwidth=10,
+                                    sashrelief="raised", bd=0, opaqueresize=True)
+        self.paned.pack(fill="both", expand=True)
+        top = ttk.Frame(self.paned)
+        bottom = ttk.Frame(self.paned)
+        self.paned.add(top, minsize=200, stretch="always")
+        self.paned.add(bottom, minsize=240, stretch="always")
+        self.paned.bind("<Configure>", self.on_paned_configure)
+        self.paned.bind("<ButtonRelease-1>", self.save_sash)
 
-        box = tk.Frame(self, width=self.W, height=self.H, bg="#222")
-        box.pack(padx=10)
-        box.pack_propagate(False)
+        self.info = ttk.Label(top, text="Choose a photo folder above.")
+        self.info.pack(anchor="w", padx=10, pady=(4, 2))
+        zoom_row = ttk.Frame(top)
+        zoom_row.pack(side="bottom", pady=(3, 3))
 
         # Interactive photo preview: scroll to zoom, drag to pan.
-        self.preview = tk.Canvas(box, bg="#222", highlightthickness=0,
-                                 cursor="crosshair")
-        self.preview.pack(fill="both", expand=True)
+        self.preview = tk.Canvas(top, bg="#222", highlightthickness=0,
+                                 cursor="crosshair", width=200, height=100)
+        self.preview.pack(fill="both", expand=True, padx=10)
+        self.preview.bind("<Configure>", self.on_preview_resize)
         self.original_img = None
         self.preview_photo = None
         self.zoom = 1.0
@@ -684,10 +930,8 @@ class TaggerTab(ttk.Frame):
                              if sys.platform == "darwin" else
                              ("<Alt-Left>", "<Alt-Right>"))
         self.bind_all(back_key, lambda e: self.back() if self.winfo_ismapped() else None)
-        self.bind_all(fwd_key, lambda e: self.skip() if self.winfo_ismapped() else None)
+        self.bind_all(fwd_key, lambda e: self.advance() if self.winfo_ismapped() else None)
 
-        zoom_row = ttk.Frame(self)
-        zoom_row.pack(pady=(3, 0))
         ttk.Button(zoom_row, text="−", width=4,
                    command=lambda: self.zoom_at(self.W / 2, self.H / 2, 1 / 1.25)
                    ).pack(side="left", padx=2)
@@ -709,24 +953,28 @@ class TaggerTab(ttk.Frame):
             ttk.Label(zoom_row, text="Pinch to zoom, two-finger scroll to pan"
                       ).pack(side="left", padx=4)
 
-        ttk.Label(self, text="Click player names below (click again to undo), "
+        ttk.Label(bottom, text="Click player names below (click again to undo), "
                   "or type. Enter = save and next."
                   ).pack(anchor="w", padx=10, pady=(8, 2))
         self.var = tk.StringVar()
-        self.entry = ttk.Entry(self, textvariable=self.var, font=("", 14))
+        self.entry = ttk.Entry(bottom, textvariable=self.var, font=("", 14))
         self.entry.pack(fill="x", padx=10)
         self.var.trace_add("write", lambda *a: self.sync())
         self.entry.bind("<Return>", lambda e: self.save_next())
 
-        wrap = ttk.Frame(self)
+        footer = ttk.Frame(bottom)  # buttons and status stay put under the table
+        footer.pack(side="bottom", fill="x")
+        wrap = ttk.Frame(bottom)
         wrap.pack(fill="both", expand=True, padx=10, pady=4)
-        self.canvas = tk.Canvas(wrap, height=150, highlightthickness=0)
+        self.canvas = tk.Canvas(wrap, height=60, highlightthickness=0)
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.btn_frame = ttk.Frame(self.canvas)
-        self.canvas.create_window((0, 0), window=self.btn_frame, anchor="nw")
+        self.btn_window = self.canvas.create_window((0, 0), window=self.btn_frame,
+                                                    anchor="nw")
+        self.canvas.bind("<Configure>", self.on_table_resize)
         self.btn_frame.bind("<Configure>", lambda e: self.canvas.configure(
             scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all(
@@ -735,42 +983,73 @@ class TaggerTab(ttk.Frame):
         self.buttons = {}
         self.syncing = False
 
-        row = ttk.Frame(self)
+        row = ttk.Frame(footer)
         row.pack(pady=4)
         ttk.Button(row, text="< Back", command=self.back).pack(side="left", padx=3)
         ttk.Button(row, text="Same as previous",
                    command=self.same_as_prev).pack(side="left", padx=3)
-        ttk.Button(row, text="Skip", command=self.skip).pack(side="left", padx=3)
-        ign = ttk.Menubutton(row, text="Ignore \u25be")
-        menu = tk.Menu(ign, tearoff=0)
-        menu.add_command(label="Ignore this photo, go to next",
-                         command=self.ignore_here)
-        menu.add_command(label="Ignore this photo and every photo after it",
-                         command=self.ignore_from_here)
-        menu.add_command(label="Ignore every photo before this one",
-                         command=self.ignore_before_here)
-        menu.add_separator()
-        menu.add_command(label="Stop ignoring this photo",
-                         command=self.unignore_here)
-        menu.add_command(label="Stop ignoring every photo in the folder",
-                         command=self.unignore_all)
-        ign["menu"] = menu
-        ign.pack(side="left", padx=3)
+        ttk.Button(row, text="Skip (ignore)", command=self.skip).pack(side="left", padx=3)
         ttk.Button(row, text="Save and next (Enter)",
                    command=self.save_next).pack(side="left", padx=3)
         ttk.Button(row, text="Next untagged \u203a",
                    command=self.next_untagged).pack(side="left", padx=3)
 
-        self.status = ttk.Label(self, text="")
+        self.status = ttk.Label(footer, text="")
         self.status.pack(anchor="w", padx=10)
-        mod_name = "Cmd" if sys.platform == "darwin" else "Ctrl"
-        back_name, fwd_name = (("Cmd+[", "Cmd+]") if sys.platform == "darwin"
-                               else ("Alt+Left", "Alt+Right"))
-        ttk.Label(self, foreground="gray",
-                  text=f"Shortcuts: {back_name} back, {fwd_name} skip, "
-                       f"{mod_name}+Plus/Minus zoom, {mod_name}+0 fit."
-                  ).pack(anchor="w", padx=10)
         self.load_roster()
+
+    # ---- resizable layout
+    def on_paned_configure(self, event):
+        """Put the divider at its saved spot (default: photo gets ~58%) once."""
+        if self._sash_ready or event.height < 300:
+            return
+        self._sash_ready = True
+        try:
+            ratio = float(self.cfg.get("sash_ratio", 0.58))
+        except (TypeError, ValueError):
+            ratio = 0.58
+        ratio = min(0.8, max(0.25, ratio))
+        self.after_idle(lambda: self.paned.sash_place(0, 0, int(event.height * ratio)))
+
+    def save_sash(self, _event=None):
+        try:
+            h = self.paned.winfo_height()
+            y = self.paned.sash_coord(0)[1]
+            if h > 300:
+                self.cfg["sash_ratio"] = round(y / h, 3)
+                save_config(self.cfg)
+        except Exception:  # noqa
+            pass
+
+    def on_preview_resize(self, _event=None):
+        if self._resize_job:
+            self.after_cancel(self._resize_job)
+        self._resize_job = self.after(60, self.apply_preview_resize)
+
+    def apply_preview_resize(self):
+        self._resize_job = None
+        if self.original_img is None:
+            return
+        if self.fitted:
+            self.reset_zoom()
+        else:
+            self.render_preview()
+
+    def calc_cell_width(self):
+        try:
+            import tkinter.font as tkfont
+            return tkfont.nametofont("TkDefaultFont").measure("0") * 20 + 30
+        except Exception:  # noqa
+            return 190
+
+    def on_table_resize(self, event):
+        """As the window gets wider or narrower, the name table re-flows."""
+        self.canvas.itemconfigure(self.btn_window, width=event.width)
+        cols = max(1, event.width // self.cell_w)
+        if cols != self.cols:
+            self.cols = cols
+            if self.team_btn is not None:
+                self.layout_buttons(self._shown, reset_scroll=False)
 
     # ---- roster
     def load_roster(self):
@@ -857,7 +1136,7 @@ class TaggerTab(ttk.Frame):
         except OSError:
             self.files = []
         self.folder = os.path.normpath(folder)
-        self.states, self.skipped = {}, set()
+        self.states = {}
         self.crop_boxes = load_crops(self.folder)
         self.i = 0
         if not self.files:
@@ -910,14 +1189,11 @@ class TaggerTab(ttk.Frame):
         for step in range(1, n + 1):
             k = (self.i + step) % n
             p = self.files[k]
-            if self.states.get(p, "untagged") == "untagged" and p not in self.skipped:
+            if self.states.get(p, "untagged") == "untagged":
                 self.i = k
                 self.show()
                 return
-        msg = "No untagged photos left."
-        if self.skipped:
-            msg += f" ({len(self.skipped)} skipped this session.)"
-        self.status.config(text=msg)
+        self.status.config(text="No untagged photos left.")
 
     def persist_crops(self):
         if self.folder:
@@ -961,8 +1237,8 @@ class TaggerTab(ttk.Frame):
         self.entry.focus_set()
         self.entry.icursor("end")
         if self.ignored:
-            self.status.config(text="Ignored: Step 2 will leave this photo alone. "
-                               "Save a name to tag it instead.")
+            self.status.config(text="Ignored (skipped): Step 2 will leave this photo "
+                               "alone. Pick a name or Team to tag it instead.")
         else:
             self.status.config(text="Already tagged. Edit or press Enter to keep."
                                if existing else "")
@@ -1045,87 +1321,32 @@ class TaggerTab(ttk.Frame):
                                       dash=(7, 3))
         self.preview.create_text(x1 + 8, y1 + 8, anchor="nw", fill="white",
                                  text="16:9 CROP", font=("TkDefaultFont", 10, "bold"))
-        # Four visible corner grips. Drag any corner to resize/zoom the crop;
-        # the opposite corner stays fixed and the 16:9 ratio is preserved.
-        grip = 7
-        for gx, gy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
-            self.preview.create_rectangle(
-                gx - grip, gy - grip, gx + grip, gy + grip,
-                fill="white", outline="#333333", width=1)
 
     def crop_press(self, event):
         rect = self.crop_rect()
         if rect is None:
             return
         l, t, r, b = rect
-        # Hit-test the corner grips in screen coordinates so they remain easy
-        # to grab regardless of the current preview zoom.
-        x1, y1 = self.preview_x + l * self.zoom, self.preview_y + t * self.zoom
-        x2, y2 = self.preview_x + r * self.zoom, self.preview_y + b * self.zoom
-        hit_radius = 14
-        corners = {
-            "tl": (x1, y1), "tr": (x2, y1),
-            "bl": (x1, y2), "br": (x2, y2),
-        }
-        for corner, (cx, cy) in corners.items():
-            if abs(event.x - cx) <= hit_radius and abs(event.y - cy) <= hit_radius:
-                self._crop_drag_anchor = ("resize", corner, rect)
-                return
-        px = (event.x - self.preview_x) / self.zoom
-        py = (event.y - self.preview_y) / self.zoom
+        px, py = (event.x - self.preview_x) / self.zoom, (event.y - self.preview_y) / self.zoom
         if l <= px <= r and t <= py <= b:
-            self._crop_drag_anchor = ("move", px, py, rect)
+            self._crop_drag_anchor = (px, py, rect)
         else:
             self._crop_drag_anchor = None
 
     def crop_drag(self, event):
         if not self._crop_drag_anchor:
             return
+        start_x, start_y, rect = self._crop_drag_anchor
+        px, py = (event.x - self.preview_x) / self.zoom, (event.y - self.preview_y) / self.zoom
+        dx, dy = px - start_x, py - start_y
+        l, t, r, b = rect
         iw, ih = self.original_img.size
-        mode = self._crop_drag_anchor[0]
-
-        if mode == "move":
-            _, start_x, start_y, rect = self._crop_drag_anchor
-            px = (event.x - self.preview_x) / self.zoom
-            py = (event.y - self.preview_y) / self.zoom
-            dx, dy = px - start_x, py - start_y
-            l, t, r, b = rect
-            width, height = r - l, b - t
-            nl = min(max(0, l + dx), iw - width)
-            nt = min(max(0, t + dy), ih - height)
-            updated = (nl, nt, nl + width, nt + height)
-        else:
-            _, corner, rect = self._crop_drag_anchor
-            l, t, r, b = rect
-            # The corner opposite the dragged handle remains anchored.
-            anchors = {
-                "tl": (r, b, -1, -1),
-                "tr": (l, b, 1, -1),
-                "bl": (r, t, -1, 1),
-                "br": (l, t, 1, 1),
-            }
-            ax, ay, sx, sy = anchors[corner]
-            px = (event.x - self.preview_x) / self.zoom
-            py = (event.y - self.preview_y) / self.zoom
-            raw_w = abs(px - ax)
-            raw_h = abs(py - ay)
-            # Use the stronger movement axis, then derive the other dimension
-            # from 16:9. Clamp to the available image area on both axes.
-            width = max(raw_w, raw_h * (16 / 9))
-            max_w = min(
-                ax if sx < 0 else iw - ax,
-                (ay if sy < 0 else ih - ay) * (16 / 9),
-            )
-            min_w = min(max_w, max(40.0, min(iw, ih) * 0.03))
-            width = min(max(width, min_w), max_w)
-            height = width * 9 / 16
-            nl = ax - width if sx < 0 else ax
-            nt = ay - height if sy < 0 else ay
-            updated = (nl, nt, nl + width, nt + height)
-
+        width, height = r - l, b - t
+        nl = min(max(0, l + dx), iw - width)
+        nt = min(max(0, t + dy), ih - height)
         path = self.current_path()
         if path:
-            self.crop_boxes[path] = updated
+            self.crop_boxes[path] = (nl, nt, nl + width, nt + height)
         self.render_preview()
 
     def display_size(self):
@@ -1140,6 +1361,7 @@ class TaggerTab(ttk.Frame):
         if self.original_img is None:
             return
         w, h = self.display_size()
+        self.fitted = True
         self.zoom = min(self.W / w, self.H / h)
         self.preview_x = (self.W - w * self.zoom) / 2
         self.preview_y = (self.H - h * self.zoom) / 2
@@ -1193,6 +1415,7 @@ class TaggerTab(ttk.Frame):
             return
         image_x = (x - self.preview_x) / self.zoom
         image_y = (y - self.preview_y) / self.zoom
+        self.fitted = False
         self.zoom = new_zoom
         self.preview_x = x - image_x * self.zoom
         self.preview_y = y - image_y * self.zoom
@@ -1237,6 +1460,7 @@ class TaggerTab(ttk.Frame):
     def pan_by(self, dx, dy):
         if self.original_img is None or self.crop_mode and self._crop_drag_anchor:
             return
+        self.fitted = False
         self.preview_x += dx
         self.preview_y += dy
         self.render_preview()
@@ -1312,13 +1536,12 @@ class TaggerTab(ttk.Frame):
         if self._drag_anchor is None:
             return
         start_x, start_y, image_x, image_y = self._drag_anchor
+        self.fitted = False
         self.preview_x = image_x + event.x - start_x
         self.preview_y = image_y + event.y - start_y
         self.render_preview()
 
     # ---- name buttons
-    COLS = 4
-
     def on_wheel(self, e):
         step = -e.delta if sys.platform == "darwin" else -e.delta // 120
         self.canvas.yview_scroll(int(step), "units")
@@ -1327,8 +1550,10 @@ class TaggerTab(ttk.Frame):
         for w in self.btn_frame.winfo_children():
             w.destroy()
         self.buttons = {}
-        for k in range(self.COLS):
-            self.btn_frame.columnconfigure(k, weight=1)
+        # "Team" is always the first button, whether or not there's a roster.
+        self.team_btn = ttk.Checkbutton(self.btn_frame, text=TEAM_TAG,
+                                        variable=self.team_var, style="Toolbutton",
+                                        width=20, command=self.toggle_team)
         for player in self.roster:
             name = player["name"]
             v = tk.BooleanVar(value=False)
@@ -1339,19 +1564,33 @@ class TaggerTab(ttk.Frame):
         self.layout_buttons([p["name"] for p in self.roster])
         self.sync()
 
-    def layout_buttons(self, show):
+    def layout_buttons(self, show, reset_scroll=True):
+        self._shown = list(show)
         for b, _ in self.buttons.values():
             b.grid_forget()
-        for idx, name in enumerate(show):
-            self.buttons[name][0].grid(row=idx // self.COLS, column=idx % self.COLS,
-                                       padx=2, pady=2, sticky="ew")
-        self.canvas.yview_moveto(0)
+        if self.team_btn is not None:
+            self.team_btn.grid_forget()
+        cols = max(1, self.cols)
+        for k in range(40):
+            self.btn_frame.columnconfigure(
+                k, weight=1 if k < cols else 0,
+                uniform="names" if k < cols else "")
+        cells = ([self.team_btn] if self.team_btn is not None else []) + [
+            self.buttons[n][0] for n in show if n in self.buttons]
+        for idx, widget in enumerate(cells):
+            widget.grid(row=idx // cols, column=idx % cols, padx=2, pady=2,
+                        sticky="ew")
+        if reset_scroll:
+            self.canvas.yview_moveto(0)
 
     def sync(self):
         """Keep the buttons in step with what's typed in the box."""
-        if self.syncing or not self.buttons:
+        if self.syncing:
             return
         typed = {n.lower() for n in self.parse()}
+        self.team_var.set(TEAM_TAG.lower() in typed)
+        if not self.buttons:
+            return
         for name, (_, v) in self.buttons.items():
             v.set(name.lower() in typed)
         # Narrow the buttons while a partial name is being typed
@@ -1367,12 +1606,22 @@ class TaggerTab(ttk.Frame):
             self.layout_buttons(show)
 
     def toggle(self, name):
-        names = self.parse()
+        names = [n for n in self.parse() if not is_team_name(n)]
         lower = [n.lower() for n in names]
         if name.lower() in lower:
             names = [n for n in names if n.lower() != name.lower()]
         else:
             names.append(name)
+        self.syncing = True
+        self.var.set(", ".join(names))
+        self.syncing = False
+        self.sync()
+        self.entry.focus_set()
+        self.entry.icursor("end")
+
+    def toggle_team(self):
+        """Team replaces any players; click it again to undo."""
+        names = [] if any(is_team_name(n) for n in self.parse()) else [TEAM_TAG]
         self.syncing = True
         self.var.set(", ".join(names))
         self.syncing = False
@@ -1390,7 +1639,7 @@ class TaggerTab(ttk.Frame):
         for part in re.split(r"[;,]", self.var.get()):
             part = part.strip()
             if part:
-                part = lookup.get(part.lower(), part)
+                part = TEAM_TAG if is_team_name(part) else lookup.get(part.lower(), part)
                 if part not in names:
                     names.append(part)
         return names
@@ -1402,7 +1651,7 @@ class TaggerTab(ttk.Frame):
 
         names = self.parse()
         if not names:
-            self.status.config(text="No player selected. Choose a name or press Skip.")
+            self.status.config(text="Choose a player or Team first, or press Skip (ignore).")
             return
 
         path = self.files[self.i]
@@ -1437,10 +1686,14 @@ class TaggerTab(ttk.Frame):
 
         self.prev_names = names
         self.states[path] = "tagged"
-        self.skipped.discard(path)
         lower = {p["name"].lower() for p in self.roster}
-        unknown = [n for n in names if self.roster and n.lower() not in lower]
-        self.advance("Saved." + (" No longer ignored." if self.ignored else "") +
+        unknown = [n for n in names
+                   if self.roster and n.lower() not in lower and not is_team_name(n)]
+        was_ignored = self.ignored
+        self.ignored = False
+        self.render_preview()   # removes the IGNORED badge right away
+        self.update_info()
+        self.advance("Saved." + (" No longer ignored." if was_ignored else "") +
                      (f" (not on roster: {', '.join(unknown)})" if unknown else ""))
 
     def advance(self, msg=""):
@@ -1474,65 +1727,13 @@ class TaggerTab(ttk.Frame):
             self.refresh_states(paths)
         return ok
 
-    def ignore_here(self):
-        if self.files and self._mark([self.i], True):
-            self.advance("Ignored. Step 2 will leave that photo alone.")
-
-    def ignore_from_here(self):
-        if not self.files:
-            return
-        n = len(self.files) - self.i
-        if n > 1 and not messagebox.askyesno(
-                "Ignore photos",
-                f"Mark {n} photos (this one through the last) as ignored?\n\n"
-                "Step 2 will leave them alone. You can undo this from the "
-                "Ignore menu."):
-            return
-        if self._mark(range(self.i, len(self.files)), True):
-            self.show()
-            self.status.config(text=f"Ignored {n} photo(s), this one through the last.")
-
-    def ignore_before_here(self):
-        if not self.files:
-            return
-        if self.i == 0:
-            self.status.config(text="There are no photos before this one.")
-            return
-        if not messagebox.askyesno(
-                "Ignore photos",
-                f"Mark the {self.i} photos before this one as ignored?\n\n"
-                "Step 2 will leave them alone. You can undo this from the "
-                "Ignore menu."):
-            return
-        n = self.i
-        if self._mark(range(0, self.i), True):
-            self.show()
-            self.status.config(text=f"Ignored the {n} photo(s) before this one.")
-
-    def unignore_here(self):
-        if self.files and self._mark([self.i], False):
-            self.show()
-            self.status.config(text="No longer ignored.")
-
-    def unignore_all(self):
-        if not self.files:
-            return
-        if not messagebox.askyesno(
-                "Stop ignoring",
-                f"Remove the ignore mark from all {len(self.files)} photos in "
-                "this folder?"):
-            return
-        if self._mark(range(len(self.files)), False):
-            self.show()
-            self.status.config(text="Removed the ignore mark from every photo.")
-
     def skip(self):
-        """Discard the current unsaved selection and move on without writing."""
-        if self.files and not self.saving:
-            self.var.set("")
+        """Mark this photo ignored (Step 2 leaves it alone) and go to the next."""
+        if self.files and not self.saving and self._mark([self.i], True):
             self._drag_anchor = None
-            self.skipped.add(self.files[self.i])
-            self.advance("Skipped. No keywords were written.")
+            self.ignored = True
+            self.render_preview()
+            self.advance("Skipped: marked ignored. Step 2 will leave it alone.")
 
     def back(self):
         if self.files and self.i > 0:
@@ -1630,7 +1831,7 @@ def build_rename_tab(parent, exiftool, folder_var, sport_var, team_var, cfg, tag
             parent.after(0, lambda: confirm(stats))
 
         def confirm(stats):
-            todo = stats["tagged"] + stats["untagged"]
+            todo = stats["tagged"] + stats["team"] + stats["untagged"]
             if todo == 0:
                 messagebox.showinfo(
                     "Nothing to do",
@@ -1641,9 +1842,12 @@ def build_rename_tab(parent, exiftool, folder_var, sport_var, team_var, cfg, tag
                 return
             lines = [f"{stats['total']} photos in this folder:",
                      f"   {stats['tagged']} will be tagged and renamed"]
+            if stats["team"]:
+                lines.append(f"   {stats['team']} are team photos "
+                             "(generic caption and file name)")
             if stats["untagged"]:
-                lines.append(f"   {stats['untagged']} have no player name "
-                             "(they get the generic caption)")
+                lines.append(f"   {stats['untagged']} have no tag at all "
+                             "(they also get the generic caption)")
             if stats["ignored"]:
                 lines.append(f"   {stats['ignored']} are ignored and left alone")
             if stats["crops"]:
@@ -1682,7 +1886,8 @@ def main():
     exiftool = find_exiftool()
     root = tk.Tk()
     root.title("Photo Tagger")
-    root.geometry("880x960")
+    root.geometry("900x900")
+    root.minsize(700, 620)
 
     if not exiftool:
         messagebox.showerror(
@@ -1737,10 +1942,14 @@ def main():
             tagger.load(d)
 
     ttk.Button(top, text="Browse...", command=pick).pack(side="left")
+    ttk.Button(top, text="Check for updates",
+               command=lambda: check_for_updates(root, cfg, manual=True)
+               ).pack(side="left", padx=(6, 0))
 
     start = folder_var.get()
     if start and os.path.isdir(start):
         root.after(200, lambda: tagger.load(start))
+    root.after(3000, lambda: check_for_updates(root, cfg))  # quiet check at launch
     root.mainloop()
 
 

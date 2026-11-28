@@ -44,8 +44,9 @@ For a volleyball match against Cumberlands on October 3, 2026, with team name
   Men's and women's versions work (for example "Women's Soccer").
 - Team names ending in "s" get a trailing apostrophe only (Lions' ...).
 - Duplicate file names are numbered: `bheineman-vs-cumberlands-2.jpg`.
-- A photo with no player name gets a generic caption, such as "FHU volleyball in
-  action against Cumberlands on October 3, 2026", and no headline.
+- Team photos (the **Team** button) and photos with no tag at all get a generic
+  caption, such as "FHU volleyball in action against Cumberlands on October 3,
+  2026", no headline, and the file name `team-vs-cumberlands.jpg`.
 - Headline and caption go into both the IPTC and XMP fields.
 - If you enter a photographer, each copy's Copyright field is set to that name.
   Leave it blank to keep the copyright already on the photos.
@@ -59,10 +60,15 @@ For a volleyball match against Cumberlands on October 3, 2026, with team name
 2. Pick the sport. Click **Edit roster**, paste the roster page address from
    your athletics site, and click **Import** (names and jersey numbers), or type
    names one per line. Rosters are saved per sport.
-3. Click player names under each photo (click again to undo), or type. Press
-   Enter to save and move on. The line above the photo shows how many photos are
-   tagged, ignored, and still to go. **Next untagged** jumps to the next photo
-   without a name.
+3. Click player names under each photo (click again to undo), or type. Click
+   **Team** for a team or group shot. It's always the first button, and it
+   replaces any players. Press Enter to save and move on. The line above the
+   photo shows how many photos are tagged, ignored, and still to go. **Next
+   untagged** jumps to the next photo without a tag.
+
+The name buttons re-flow as you resize the window, and the bar between the photo
+and the names can be dragged to make the photo shorter or taller. Its position
+is remembered.
 
 Zoom with the + / - buttons, Command or Ctrl plus / minus, or scrolling. Drag to
 pan and double-click to fit. On a Mac you can install `pyobjc-framework-Cocoa`
@@ -71,18 +77,17 @@ cropped copies are exported at 1920 x 1080 and the crops are remembered between
 sessions in a small file inside the photo folder.
 
 Shortcuts: Command+[ (Alt+Left on Windows) goes back, Command+] (Alt+Right)
-skips ahead without saving.
+moves to the next photo without changing anything.
 
-**Folders with more than one game:** use the **Ignore** menu. It marks photos
-(this one, everything after it, or everything before it) with an `_ignore`
-keyword, and Step 2 leaves them completely alone. Their player names stay on the
-photo. Saving a name on an ignored photo un-ignores it. **Skip** only moves to
-the next photo; Step 2 still gives an untagged photo the generic caption.
+**Skip (ignore)** marks the photo with an `_ignore` keyword and moves on. Step 2
+leaves ignored photos completely alone: no copy, no caption, no rename. That's
+how you pass over photos from other games in the same folder. An ignored photo
+shows a red IGNORED badge, and picking a name or Team for it un-ignores it.
 
 **Step 2: Caption and rename**
 1. Enter your team or school name, sport, opponent, date, and photographer.
 2. Click **Tag and rename photos**. The app first shows a summary: how many
-   photos will be tagged, are ignored, or have no name; any names that aren't on
+   photos will be tagged, are team photos, are ignored, or have no tag; any names that aren't on
    the roster (likely typos); and an example caption and file name. Confirm and
    it makes the copies in a `Tagged` folder inside your photo folder.
 3. Tick **When finished, mark these photos as ignored** if you're working through
@@ -98,6 +103,23 @@ sites. If a page is laid out differently, paste the names in by hand.
 Your settings (last folder, team name, rosters) are saved in `.photo_tagger.json`
 in your home folder. Nothing is sent anywhere except the roster page request you
 start yourself.
+
+## Updates
+
+The installed app checks GitHub for a newer release a few seconds after it
+starts. If there is one, it shows the release notes and offers to download it:
+- **Mac:** the right installer for your chip is downloaded to your Downloads
+  folder and opened. Quit Photo Tagger, then finish the install.
+- **Windows:** the zip is downloaded to Downloads and unzipped, and the folder is
+  opened. Run the new `Photo Tagger.exe` from there.
+
+**Later** asks again next launch, **Skip this version** stops asking about that
+version, and the **Check for updates** button next to Browse checks any time.
+Downloads are verified against the checksum GitHub publishes for each file.
+
+For this to work in your copy of the repo, set `UPDATE_REPO` near the top of
+`photo_tagger.py` to `"your-username/your-repo"`. The version number comes from
+the release tag (`v1.2.0`), which the GitHub build stamps into the app.
 
 ## Run it from source
 
