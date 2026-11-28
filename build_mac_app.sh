@@ -71,8 +71,15 @@ pyinstaller --noconfirm --clean --windowed \
 deactivate
 
 mkdir -p "$HERE/dist"
-rm -rf "$HERE/dist/Photo Tagger.app"
+# A previous build's app has read-only files inside, which rm can't delete until
+# they're made writable.
+if [ -e "$HERE/dist/Photo Tagger.app" ]; then
+  chflags -R nouchg "$HERE/dist/Photo Tagger.app" 2>/dev/null || true
+  chmod -R u+w "$HERE/dist/Photo Tagger.app" 2>/dev/null || true
+  rm -rf "$HERE/dist/Photo Tagger.app"
+fi
 cp -R "dist/Photo Tagger.app" "$HERE/dist/"
+chmod -R u+w "$HERE/dist/Photo Tagger.app"   # so the next build can replace it
 
 # ---- Installers (pkgbuild and hdiutil come with macOS)
 # Optional: to sign the installer, run with your certificate name, e.g.

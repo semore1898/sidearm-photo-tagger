@@ -54,9 +54,10 @@ For a volleyball match against Cumberlands on October 3, 2026, with team name
 ## Using it
 
 **Step 1: Tag players**
-1. Choose the folder of photos (Browse). Step 1 writes player names into the
-   photos in that folder, so work on copies and keep your true originals
-   somewhere else.
+1. Choose the folder of photos (Browse). Step 1 doesn't change your photos: your
+   choices are saved in a small hidden file, `.photo_tagger_tags.json`, in that
+   folder. (Photos that already have keywords inside them, for example from
+   Lightroom, are read as they are until you tag them here.)
 2. Pick the sport. Click **Edit roster**, paste the roster page address from
    your athletics site, and click **Import** (names and jersey numbers), or type
    names one per line. Rosters are saved per sport.
@@ -72,17 +73,21 @@ is remembered.
 
 Zoom with the + / - buttons, Command or Ctrl plus / minus, or scrolling. Drag to
 pan and double-click to fit. On a Mac you can install `pyobjc-framework-Cocoa`
-to pinch to zoom (see Setup). Use **16:9 Crop** to place a 16:9 crop for a photo;
-cropped copies are exported at 1920 x 1080 and the crops are remembered between
-sessions in a small file inside the photo folder.
+to pinch to zoom (see Setup). Use **16:9 Crop** to frame a photo: drag inside the box to move it, or drag a
+corner handle to make it larger or smaller (it always stays 16:9) and crop in
+closer to the action. Faint thirds guide lines follow the box. The readout shows
+the crop size in pixels and turns orange when it's under 1920 wide, since it will
+be enlarged a bit on export. Cropped copies are exported at 1920 x 1080, and the
+crops are remembered between sessions in a small file inside the photo folder.
 
 Shortcuts: Command+[ (Alt+Left on Windows) goes back, Command+] (Alt+Right)
 moves to the next photo without changing anything.
 
-**Skip (ignore)** marks the photo with an `_ignore` keyword and moves on. Step 2
-leaves ignored photos completely alone: no copy, no caption, no rename. That's
-how you pass over photos from other games in the same folder. An ignored photo
-shows a red IGNORED badge, and picking a name or Team for it un-ignores it.
+**Skip (ignore)** marks the photo ignored and moves on. Step 2 leaves ignored
+photos completely alone: no copy, no caption, no rename. That's how you pass over
+photos from other games in the same folder. The **Ignored** checkbox shows
+whether the current photo is ignored; untick it to use the photo after all.
+Picking a name or Team on an ignored photo also un-ignores it.
 
 **Step 2: Caption and rename**
 1. Enter your team or school name, sport, opponent, date, and photographer.
@@ -93,9 +98,10 @@ shows a red IGNORED badge, and picking a name or Team for it un-ignores it.
 3. Tick **When finished, mark these photos as ignored** if you're working through
    a folder with several games, so the next game's run skips them.
 
-> Step 1 writes keywords **into the photos in the folder you chose**. Step 2
-> leaves those photos alone (other than the optional ignore mark) and writes to
-> `Tagged`.
+> Your original photos are never changed. Step 2 makes copies in `Tagged` and
+> writes the names (as keywords), headline, caption, and copyright into the
+> copies only. Keep the photos' file names the same between Steps 1 and 2, and
+> keep the tags file with them if you move the folder.
 
 Roster import reads the standard roster table found on Sidearm-powered athletics
 sites. If a page is laid out differently, paste the names in by hand.

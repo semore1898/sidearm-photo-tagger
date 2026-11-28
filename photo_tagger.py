@@ -172,30 +172,6 @@ def split_ignore(names):
     return clean, len(clean) != len(names)
 
 
-def set_ignored(exiftool, paths, on=True):
-    """Add or remove the ignore keyword on many photos in one ExifTool run.
-    Player-name keywords already on the photos are left as they are."""
-    args = ["-charset", "utf8", "-codedcharacterset=utf8",
-            "-overwrite_original", "-m",
-            f"-IPTC:Keywords-={IGNORE_TAG}", f"-XMP-dc:Subject-={IGNORE_TAG}"]
-    if on:
-        args += [f"-IPTC:Keywords+={IGNORE_TAG}",
-                 f"-XMP-dc:Subject+={IGNORE_TAG}"]
-    args += list(paths)
-    argfile = None
-    try:
-        with tempfile.NamedTemporaryFile("w", suffix=".args", delete=False,
-                                         encoding="utf-8") as tf:
-            tf.write("\n".join(args))
-            argfile = tf.name
-        r = run([exiftool, "-@", argfile])
-        details = "\n".join(p for p in (r.stderr.strip(), r.stdout.strip()) if p)
-        return r.returncode == 0, details
-    finally:
-        if argfile and os.path.exists(argfile):
-            os.unlink(argfile)
-
-
 # ------------------------------------------------------------ text builders
 def clean_word(w):
     return re.sub(r"[^A-Za-z0-9]", "", w)
@@ -272,15 +248,14 @@ def process(exiftool, folder, team, sport, opponent, date, photographer, crop_bo
             return
         used = {}
         ok = skipped = ignored = 0
-        processed = []
+        processed = {}
+        tags = load_tags(folder)
         batch = read_keywords_batch(
             exiftool, [os.path.normpath(os.path.join(folder, f)) for f in files])
         for f in files:
             src = os.path.normpath(os.path.join(folder, f))
-            names = batch.get(src)
-            if names is None:
-                names = read_keywords(exiftool, src)
-            if split_ignore(names)[1]:
+            names, is_ignored = effective_names(src, tags, batch, exiftool)
+            if is_ignored:
                 log(f"Ignored (left alone): {f}")
                 ignored += 1
                 continue
@@ -329,6 +304,10 @@ def process(exiftool, folder, team, sport, opponent, date, photographer, crop_bo
                 # rotated upright, so force Orientation to normal afterwards.
                 args += ["-TagsFromFile", src, "-all:all",
                          "-Orientation#=1", "-ThumbnailImage="]
+            # The copy gets exactly the names chosen in the app as its keywords.
+            args += ["-IPTC:Keywords=", "-XMP-dc:Subject="]
+            for n in map(safe, names):
+                args += [f"-IPTC:Keywords+={n}", f"-XMP-dc:Subject+={n}"]
             args += [
                 f"-IPTC:Headline={headline}",
                 f"-XMP-photoshop:Headline={headline}",
@@ -352,12 +331,12 @@ def process(exiftool, folder, team, sport, opponent, date, photographer, crop_bo
                 continue
             log(f"{f}  ->  {fname}")
             ok += 1
-            processed.append(src)
+            processed[src] = names
         if mark_done and processed:
-            good, err = set_ignored(exiftool, processed, True)
-            log(f"\nMarked {len(processed)} original photo(s) as ignored so the "
-                "next game skips them." if good else
-                f"\nCouldn't mark the originals as ignored: {err}")
+            good = mark_ignored(folder, processed)
+            log(f"\nMarked {len(processed)} photo(s) as ignored so the next game "
+                "skips them." if good else
+                "\nCouldn't save the ignore marks in this folder.")
         log(f"\nDone. {ok} tagged ({skipped} had no player name and got the "
             f"generic caption). {ignored} ignored.\nSaved in: {out}")
     except Exception as e:  # noqa
@@ -531,32 +510,6 @@ def save_config(cfg):
         pass
 
 
-def write_keywords(exiftool, path, names):
-    """Replace the photo's keywords with exactly these names."""
-    args = ["-charset", "utf8", "-codedcharacterset=utf8",
-            "-overwrite_original", "-m",
-            "-IPTC:Keywords=", "-XMP-dc:Subject="]
-    for n in map(safe, names):
-        args += [f"-IPTC:Keywords+={n}", f"-XMP-dc:Subject+={n}"]
-    args.append(path)
-
-    argfile = None
-    try:
-        with tempfile.NamedTemporaryFile("w", suffix=".args", delete=False,
-                                         encoding="utf-8") as tf:
-            tf.write("\n".join(args))
-            argfile = tf.name
-        r = run([exiftool, "-@", argfile])
-        details = "\n".join(part for part in
-                             (r.stderr.strip(), r.stdout.strip()) if part)
-        if r.returncode != 0 and not details:
-            details = f"ExifTool exited with code {r.returncode}."
-        return r.returncode == 0, details
-    finally:
-        if argfile and os.path.exists(argfile):
-            os.unlink(argfile)
-
-
 CROPS_FILENAME = ".photo_tagger_crops.json"
 
 
@@ -590,6 +543,60 @@ def save_crops(folder, crop_boxes):
         pass
 
 
+TAGS_FILENAME = ".photo_tagger_tags.json"
+
+
+def load_tags(folder):
+    """Tags chosen in Step 1, kept in a small file in the photo folder:
+    {full path: {"names": [...], "ignored": bool}}."""
+    try:
+        with open(os.path.join(folder, TAGS_FILENAME), encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:  # noqa
+        return {}
+    tags = {}
+    for name, entry in raw.items():
+        if isinstance(entry, dict) and isinstance(entry.get("names"), list):
+            tags[os.path.normpath(os.path.join(folder, name))] = {
+                "names": [str(n) for n in entry["names"]],
+                "ignored": bool(entry.get("ignored"))}
+    return tags
+
+
+def save_tags(folder, tags):
+    here = os.path.normpath(folder)
+    data = {os.path.basename(p): e for p, e in tags.items()
+            if os.path.dirname(os.path.normpath(p)) == here}
+    path = os.path.join(folder, TAGS_FILENAME)
+    try:
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(path + ".tmp", path)
+        return True
+    except OSError:
+        return False
+
+
+def effective_names(path, tags, batch, exiftool):
+    """(names, ignored) for a photo. A tag saved in the app wins; otherwise use
+    the keywords already inside the photo (for example from Lightroom)."""
+    entry = tags.get(path)
+    if entry is not None:
+        return list(entry["names"]), bool(entry["ignored"])
+    names = batch.get(path) if batch is not None else None
+    if names is None:
+        names = read_keywords(exiftool, path)
+    return split_ignore(names)
+
+
+def mark_ignored(folder, names_by_path):
+    """Mark photos as ignored in the tags file (used after Step 2 if asked)."""
+    tags = load_tags(folder)
+    for p, names in names_by_path.items():
+        tags[p] = {"names": list(names), "ignored": True}
+    return save_tags(folder, tags)
+
+
 def scan_folder(exiftool, folder, team, sport, opponent, date, roster_names,
                 crop_boxes, player_numbers):
     """What Step 2 is about to do, without changing anything."""
@@ -597,13 +604,11 @@ def scan_folder(exiftool, folder, team, sport, opponent, date, roster_names,
              for f in sorted(os.listdir(folder))
              if os.path.splitext(f)[1].lower() in EXTS and not f.startswith(".")]
     batch = read_keywords_batch(exiftool, files)
+    tags = load_tags(folder)
     stats = dict(total=len(files), tagged=0, team=0, untagged=0, ignored=0,
                  crops=0, unknown=[], sample=None)
     for src in files:
-        names = batch.get(src)
-        if names is None:
-            names = read_keywords(exiftool, src)
-        clean, is_ignored = split_ignore(names)
+        clean, is_ignored = effective_names(src, tags, batch, exiftool)
         if is_ignored:
             stats["ignored"] += 1
             continue
@@ -857,6 +862,9 @@ class TaggerTab(ttk.Frame):
         self.ignored = False
         self.folder = ""
         self.states = {}       # path -> "tagged" | "untagged" | "ignored"
+        self.tags = {}         # tags chosen in Step 1 (saved in the folder, not the photos)
+        self.file_names = {}   # keywords already inside the photos (read-only)
+        self.ignored_var = tk.BooleanVar(value=False)
         self.fitted = True     # preview is "fit to window" (re-fits when resized)
         self._resize_job = None
         self._sash_ready = False
@@ -914,6 +922,7 @@ class TaggerTab(ttk.Frame):
         self.preview.bind("<B1-Motion>", self.pan_preview)
         self.preview.bind("<Double-Button-1>", self.reset_zoom)
         self.preview.bind("<ButtonRelease-1>", self.crop_release)
+        self.preview.bind("<Motion>", self.crop_hover)
         try:
             self.preview.bind("<TouchpadScroll>", self.on_touchpad_scroll)
         except tk.TclError:
@@ -989,6 +998,8 @@ class TaggerTab(ttk.Frame):
         ttk.Button(row, text="Same as previous",
                    command=self.same_as_prev).pack(side="left", padx=3)
         ttk.Button(row, text="Skip (ignore)", command=self.skip).pack(side="left", padx=3)
+        ttk.Checkbutton(row, text="Ignored", variable=self.ignored_var,
+                        command=self.toggle_ignored).pack(side="left", padx=3)
         ttk.Button(row, text="Save and next (Enter)",
                    command=self.save_next).pack(side="left", padx=3)
         ttk.Button(row, text="Next untagged \u203a",
@@ -1137,6 +1148,8 @@ class TaggerTab(ttk.Frame):
             self.files = []
         self.folder = os.path.normpath(folder)
         self.states = {}
+        self.file_names = {}
+        self.tags = load_tags(self.folder)
         self.crop_boxes = load_crops(self.folder)
         self.i = 0
         if not self.files:
@@ -1159,30 +1172,67 @@ class TaggerTab(ttk.Frame):
                  + f"     {vals.count('tagged')} tagged, {vals.count('ignored')} "
                    f"ignored, {vals.count('untagged')} to go")
 
+    def effective(self, path):
+        """(names, ignored) for a photo: the app's saved tag, else its own keywords."""
+        entry = self.tags.get(path)
+        if entry is not None:
+            return list(entry["names"]), bool(entry["ignored"])
+        names = self.file_names.get(path)
+        if names is None:
+            names = read_keywords(self.exiftool, path)
+            self.file_names[path] = names
+        return split_ignore(names)
+
+    def set_tag(self, path, names, ignored):
+        """Save one photo's tag in the folder's tags file. Photos aren't touched."""
+        disk = load_tags(self.folder)  # re-read first so nothing else gets overwritten
+        disk[path] = {"names": list(names), "ignored": bool(ignored)}
+        if not save_tags(self.folder, disk):
+            return False
+        self.tags = disk
+        return True
+
     def refresh_states(self, paths=None):
-        """Re-read which photos are tagged or ignored (one quick ExifTool run)."""
-        paths = list(paths) if paths is not None else list(self.files)
-        if not paths:
+        """Re-read the saved tags and work out which photos are tagged or ignored."""
+        if not self.files:
             return
+        self.tags = load_tags(self.folder)
         token = self.folder
+        missing = [p for p in self.files if p not in self.file_names]
+
+        def recompute():
+            for p in self.files:
+                names, is_ignored = self.effective_quick(p)
+                self.states[p] = ("ignored" if is_ignored
+                                  else "tagged" if names else "untagged")
+            self.update_info()
+
+        if not missing:
+            recompute()
+            return
 
         def work():
             try:
-                batch = read_keywords_batch(self.exiftool, paths)
+                batch = read_keywords_batch(self.exiftool, missing)
             except Exception:  # noqa
-                return
+                batch = {}
 
             def apply():
                 if token != self.folder:
                     return
-                for p, names in batch.items():
-                    clean, is_ignored = split_ignore(names)
-                    self.states[p] = ("ignored" if is_ignored
-                                      else "tagged" if clean else "untagged")
-                self.update_info()
+                for p in missing:
+                    self.file_names[p] = batch.get(p, [])
+                recompute()
             self.after(0, apply)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def effective_quick(self, path):
+        """Like effective(), but never starts an ExifTool run."""
+        entry = self.tags.get(path)
+        if entry is not None:
+            return list(entry["names"]), bool(entry["ignored"])
+        return split_ignore(self.file_names.get(path, []))
 
     def next_untagged(self):
         n = len(self.files)
@@ -1209,7 +1259,8 @@ class TaggerTab(ttk.Frame):
         self._crop_drag_anchor = None
         self.crop_button.config(text="16:9 Crop")
         self.preview.config(cursor="crosshair")
-        existing, self.ignored = split_ignore(read_keywords(self.exiftool, path))
+        existing, self.ignored = self.effective(path)
+        self.ignored_var.set(self.ignored)
         self.states[path] = ("ignored" if self.ignored
                              else "tagged" if existing else "untagged")
         self.update_info()
@@ -1237,8 +1288,8 @@ class TaggerTab(ttk.Frame):
         self.entry.focus_set()
         self.entry.icursor("end")
         if self.ignored:
-            self.status.config(text="Ignored (skipped): Step 2 will leave this photo "
-                               "alone. Pick a name or Team to tag it instead.")
+            self.status.config(text="Ignored: Step 2 will leave this photo alone. "
+                               "Untick Ignored, or pick a name or Team, to use it.")
         else:
             self.status.config(text="Already tagged. Edit or press Enter to keep."
                                if existing else "")
@@ -1300,14 +1351,34 @@ class TaggerTab(ttk.Frame):
         self.preview.config(cursor="crosshair")
         self.reset_zoom()
 
+    CROP_ASPECT = 16 / 9
+    HANDLE_PX = 6    # half-size of the square corner handles
+    HIT_PX = 14      # how close the pointer must be to grab a corner
+
+    def crop_screen_rect(self, rect):
+        l, t, r, b = rect
+        z = self.zoom
+        return (self.preview_x + l * z, self.preview_y + t * z,
+                self.preview_x + r * z, self.preview_y + b * z)
+
+    def crop_handle_at(self, sx, sy, rect):
+        """Which corner ("nw", "ne", "sw", "se") is under the pointer, if any."""
+        x1, y1, x2, y2 = self.crop_screen_rect(rect)
+        corners = {"nw": (x1, y1), "ne": (x2, y1), "sw": (x1, y2), "se": (x2, y2)}
+        best, best_d = None, self.HIT_PX
+        for name, (cx, cy) in corners.items():
+            d = max(abs(sx - cx), abs(sy - cy))
+            if d <= best_d:
+                best, best_d = name, d
+        return best
+
     def draw_crop_overlay(self):
-        """Dim the excluded area while leaving the 16:9 selection fully visible."""
+        """Dim the excluded area, show thirds guide lines and corner handles."""
         rect = self.crop_rect()
         if rect is None:
             return
         l, t, r, b = rect
-        x1, y1 = self.preview_x + l * self.zoom, self.preview_y + t * self.zoom
-        x2, y2 = self.preview_x + r * self.zoom, self.preview_y + b * self.zoom
+        x1, y1, x2, y2 = self.crop_screen_rect(rect)
         iw, ih = self.original_img.size
         ix1, iy1 = self.preview_x, self.preview_y
         ix2, iy2 = ix1 + iw * self.zoom, iy1 + ih * self.zoom
@@ -1319,8 +1390,44 @@ class TaggerTab(ttk.Frame):
         self.preview.create_rectangle(x2, y1, ix2, y2, **shade)
         self.preview.create_rectangle(x1, y1, x2, y2, outline="white", width=2,
                                       dash=(7, 3))
-        self.preview.create_text(x1 + 8, y1 + 8, anchor="nw", fill="white",
-                                 text="16:9 CROP", font=("TkDefaultFont", 10, "bold"))
+        # Faint rule-of-thirds guide lines; they follow the selection as it changes.
+        for k in (1, 2):
+            gx = x1 + (x2 - x1) * k / 3
+            gy = y1 + (y2 - y1) * k / 3
+            self.preview.create_line(gx, y1, gx, y2, fill="#dcdcdc", dash=(2, 5))
+            self.preview.create_line(x1, gy, x2, gy, fill="#dcdcdc", dash=(2, 5))
+        # Corner handles: drag one to resize (the shape stays 16:9).
+        h = self.HANDLE_PX
+        for cx, cy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
+            self.preview.create_rectangle(cx - h, cy - h, cx + h, cy + h,
+                                          fill="white", outline="#333333")
+        # Size readout; orange when the crop is smaller than 1920 wide and so
+        # will be enlarged (a little softer) when exported.
+        w_px, h_px = int(round(r - l)), int(round(b - t))
+        small = w_px < 1920
+        self.preview.create_text(
+            x1 + 16, y1 + 16, anchor="nw",
+            fill="#ffb347" if small else "white", font=("TkDefaultFont", 10, "bold"),
+            text=f"16:9 CROP  {w_px} x {h_px}" + ("  (will be enlarged)" if small else ""))
+
+    def resized_crop(self, corner, rect, px, py, iw, ih):
+        """New 16:9 rectangle when a corner is dragged to image point (px, py).
+        The opposite corner stays put and the shape never leaves the photo."""
+        l, t, r, b = rect
+        fx, fy = {"se": (l, t), "nw": (r, b), "ne": (l, b), "sw": (r, t)}[corner]
+        right = corner in ("se", "ne")
+        down = corner in ("se", "sw")
+        max_w = min((iw - fx) if right else fx,
+                    ((ih - fy) if down else fy) * self.CROP_ASPECT)
+        min_w = min(max_w, 200.0)
+        dx = (px - fx) if right else (fx - px)
+        dy = (py - fy) if down else (fy - py)
+        w = max(max(dx, 0.0), max(dy, 0.0) * self.CROP_ASPECT)
+        w = min(max(w, min_w), max_w)
+        h = w / self.CROP_ASPECT
+        x1, x2 = (fx, fx + w) if right else (fx - w, fx)
+        y1, y2 = (fy, fy + h) if down else (fy - h, fy)
+        return (x1, y1, x2, y2)
 
     def crop_press(self, event):
         rect = self.crop_rect()
@@ -1328,26 +1435,49 @@ class TaggerTab(ttk.Frame):
             return
         l, t, r, b = rect
         px, py = (event.x - self.preview_x) / self.zoom, (event.y - self.preview_y) / self.zoom
-        if l <= px <= r and t <= py <= b:
-            self._crop_drag_anchor = (px, py, rect)
+        handle = self.crop_handle_at(event.x, event.y, rect)
+        if handle:
+            self._crop_drag_anchor = (handle, px, py, rect)
+        elif l <= px <= r and t <= py <= b:
+            self._crop_drag_anchor = ("move", px, py, rect)
         else:
             self._crop_drag_anchor = None
 
     def crop_drag(self, event):
         if not self._crop_drag_anchor:
             return
-        start_x, start_y, rect = self._crop_drag_anchor
+        mode, start_x, start_y, rect = self._crop_drag_anchor
         px, py = (event.x - self.preview_x) / self.zoom, (event.y - self.preview_y) / self.zoom
-        dx, dy = px - start_x, py - start_y
         l, t, r, b = rect
         iw, ih = self.original_img.size
-        width, height = r - l, b - t
-        nl = min(max(0, l + dx), iw - width)
-        nt = min(max(0, t + dy), ih - height)
+        if mode == "move":
+            dx, dy = px - start_x, py - start_y
+            width, height = r - l, b - t
+            nl = min(max(0, l + dx), iw - width)
+            nt = min(max(0, t + dy), ih - height)
+            new = (nl, nt, nl + width, nt + height)
+        else:
+            new = self.resized_crop(mode, rect, px, py, iw, ih)
         path = self.current_path()
         if path:
-            self.crop_boxes[path] = (nl, nt, nl + width, nt + height)
+            self.crop_boxes[path] = new
         self.render_preview()
+
+    def crop_hover(self, event):
+        """Show a resize cursor over the corners and a move cursor elsewhere."""
+        if not self.crop_mode or self.original_img is None:
+            return
+        cursor = "fleur"
+        rect = self.crop_rect()
+        if rect:
+            handle = self.crop_handle_at(event.x, event.y, rect)
+            if handle:
+                cursor = "size_nw_se" if handle in ("nw", "se") else "size_ne_sw"
+        try:
+            if str(self.preview.cget("cursor")) != cursor:
+                self.preview.config(cursor=cursor)
+        except tk.TclError:
+            self.preview.config(cursor="fleur")
 
     def display_size(self):
         """Size of what the preview shows: the crop (when set) or the full photo."""
@@ -1401,10 +1531,6 @@ class TaggerTab(ttk.Frame):
                                       image=self.preview_photo, anchor="nw")
         if self.crop_mode:
             self.draw_crop_overlay()
-        if getattr(self, "ignored", False):
-            self.preview.create_rectangle(8, 8, 118, 36, fill="#b00020", outline="")
-            self.preview.create_text(63, 22, text="IGNORED", fill="white",
-                                     font=("TkDefaultFont", 12, "bold"))
 
     def zoom_at(self, x, y, factor):
         """Zoom around the pointer (or the center when using the buttons)."""
@@ -1655,33 +1781,9 @@ class TaggerTab(ttk.Frame):
             return
 
         path = self.files[self.i]
-        self.saving = True
-        self.status.config(text=f"Saving keywords to {os.path.basename(path)}...")
-        self.update_idletasks()
-
-        try:
-            ok, err = write_keywords(self.exiftool, path, names)
-        except Exception as e:
-            ok, err = False, str(e)
-        finally:
-            self.saving = False
-
-        if not ok:
-            self.status.config(text=f"Couldn't save: {err or 'Unknown ExifTool error'}")
-            return
-
-        # Verify the write by reading the keywords back before advancing.
-        try:
-            saved_names, _ = split_ignore(read_keywords(self.exiftool, path))
-        except Exception as e:
-            self.status.config(text=f"Saved, but couldn't verify the keywords: {e}")
-            return
-
-        if [n.casefold() for n in saved_names] != [n.casefold() for n in names]:
-            self.status.config(
-                text="ExifTool returned success, but the saved keywords don't "
-                     f"match. Found: {', '.join(saved_names) or '(none)'}. "
-                     "Photo was not advanced.")
+        if not self.set_tag(path, names, False):
+            self.status.config(text="Couldn't save: this folder doesn't allow a small "
+                                    "tags file to be written in it.")
             return
 
         self.prev_names = names
@@ -1691,7 +1793,7 @@ class TaggerTab(ttk.Frame):
                    if self.roster and n.lower() not in lower and not is_team_name(n)]
         was_ignored = self.ignored
         self.ignored = False
-        self.render_preview()   # removes the IGNORED badge right away
+        self.ignored_var.set(False)
         self.update_info()
         self.advance("Saved." + (" No longer ignored." if was_ignored else "") +
                      (f" (not on roster: {', '.join(unknown)})" if unknown else ""))
@@ -1707,33 +1809,37 @@ class TaggerTab(ttk.Frame):
                                "That was the last photo. Go to step 2.")
 
     # ---- ignore (Step 2 leaves these photos completely alone)
-    def _mark(self, indices, on):
-        paths = [self.files[k] for k in indices]
-        if not paths:
-            return True
-        self.config(cursor="watch")
-        self.update_idletasks()
-        try:
-            ok, err = set_ignored(self.exiftool, paths, on)
-        finally:
-            self.config(cursor="")
-        if not ok:
-            self.status.config(text=f"Couldn't update: {err or 'ExifTool error'}")
-        elif on:
-            for p in paths:
-                self.states[p] = "ignored"
-            self.update_info()
-        else:
-            self.refresh_states(paths)
-        return ok
-
     def skip(self):
-        """Mark this photo ignored (Step 2 leaves it alone) and go to the next."""
-        if self.files and not self.saving and self._mark([self.i], True):
-            self._drag_anchor = None
-            self.ignored = True
-            self.render_preview()
-            self.advance("Skipped: marked ignored. Step 2 will leave it alone.")
+        """Mark this photo ignored and go to the next one."""
+        if not self.files or self.saving:
+            return
+        path = self.files[self.i]
+        names, _ = self.effective(path)
+        if not self.set_tag(path, names, True):
+            self.status.config(text="Couldn't save: this folder doesn't allow a small "
+                                    "tags file to be written in it.")
+            return
+        self.states[path] = "ignored"
+        self._drag_anchor = None
+        self.advance("Skipped: marked ignored. Step 2 will leave it alone.")
+
+    def toggle_ignored(self):
+        """The Ignored checkbox: tick to ignore this photo, untick to use it."""
+        path = self.current_path()
+        if not path:
+            return
+        want = bool(self.ignored_var.get())
+        names, _ = self.effective(path)
+        if not self.set_tag(path, names, want):
+            self.ignored_var.set(not want)
+            self.status.config(text="Couldn't save: this folder doesn't allow a small "
+                                    "tags file to be written in it.")
+            return
+        self.ignored = want
+        self.states[path] = ("ignored" if want else "tagged" if names else "untagged")
+        self.update_info()
+        self.status.config(text="Ignored: Step 2 will leave this photo alone."
+                           if want else "No longer ignored.")
 
     def back(self):
         if self.files and self.i > 0:
