@@ -160,8 +160,15 @@ pkgbuild --component "$HERE/dist/Photo Tagger.app" \
   "${SIGN_ARGS[@]}" \
   "$HERE/dist/Photo Tagger.pkg"
 
+# ---- Create a drag-to-Applications DMG
+DMG_STAGE="$WORK/dmg"
+mkdir -p "$DMG_STAGE"
+
+cp -R "$HERE/dist/Photo Tagger.app" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+
 hdiutil create -volname "Photo Tagger" \
-  -srcfolder "$HERE/dist/Photo Tagger.app" \
+  -srcfolder "$DMG_STAGE" \
   -ov -format UDZO "$HERE/dist/Photo Tagger.dmg" >/dev/null
 
 echo
